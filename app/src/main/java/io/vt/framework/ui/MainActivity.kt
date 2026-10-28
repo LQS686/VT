@@ -389,6 +389,10 @@ private fun VtRoot() {
                     kotlinx.coroutines.delay(600)
                     withContext(Dispatchers.IO) {
                         File(selected.dataDir).deleteRecursively()
+                        selected.deviceProtectedDataDir.takeIf { it.isNotBlank() }?.let {
+                            File(it).deleteRecursively()
+                            File(it).mkdirs()
+                        }
                         store.ensureGuestLayout(selected)
                     }
                     snackbar.showSnackbar("已清除 ${selected.label} 的容器数据")

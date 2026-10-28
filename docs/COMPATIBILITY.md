@@ -805,9 +805,36 @@ MuMu 实例 0（SM-S9110，旧 profile）与实例 1（23127PN0CC，新 profile�
   回退实验本身没有立即恢复，最终通过切换真机档案 + 轮换标识 + 清数据恢复。
   因果关系尚未证明，但冻结基线明确**不包含**窗口归属/输入法实验代码；
   后续输入修复必须以最小 hook 独立 A/B，禁止与身份层改动混在同一次构建。
-- 输入框聚焦会触发剪贴板 AppOps 的 `SecurityException`（Guest 包名不属于宿主 UID），
-  且输入法 served view 为空导致键盘不弹；两者仍待修复，不在本基线内。
+- 输入修复见 3.6.12：只做了剪贴板包名与 `EditorInfo.packageName` 的 IPC 期替换，
+  未改窗口归属/身份层；真机新身份验证 0×110。
 - “验证过于频繁”是独立的服务端限流，冷却或更换设备档案后可恢复，不代表 110 回归。
+
+#### 3.6.12 输入法键盘与完整清数据（2026-10-28）
+
+真机（Xiaomi 23116PN5BC / 红果 7.4.2.32）输入框聚焦时键盘不弹，定位到两个独立问题：
+
+- **剪贴板 AppOps 崩溃**：`TextView.canPaste` 调 `IClipboard.hasPrimaryClip` 时带 Guest 包名，
+  系统按调用 UID（宿主）校验包名归属，抛 `SecurityException`；hook `IClipboard$Stub$Proxy`
+  的字符串参数，仅在 IPC 调用期间把 Guest 包名换成宿主包名（`VT-CLIP`）。
+- **IMMS 拒绝 Guest 输入客户端**：IMMS 日志
+  `Rejecting this client as it reported an invalid package name. uid=10585 package=com.phoenix.read`。
+  Guest 进程 UID 属于宿主，`com.phoenix.read` 属于真机原应用 UID；IMMS 的
+  `checkIfPackageBelongsToUid()` 直接拒绝。hook
+  `IInputMethodManagerGlobalInvoker.startInputOrWindowGainedFocus`（含 async），
+  仅在调用期间把 `EditorInfo.packageName` 换成宿主包名，调用后恢复。
+- 不修改窗口 `packageName`、不伪造窗口归属；窗口焦点链本身正常
+  （`ImeFocusController` 的 `onPre/onPostWindowGainedFocus` 均触发，served view/连接建立）。
+- **MuMu 不能验证键盘 UI**：系统设置搜索框也只显示 `mInputShown=true`，屏幕无键盘；
+  键盘必须在真机验证。
+
+验证（真机，`dataDir + data_de` 完整清除后的新身份 `serial=VT63FC7C7CD8`）：
+feed → 剧场 → 搜索页，键盘正常弹出；`adb shell input text hello` 可输入并出现联想；
+全程 **0×110、0 提示**。
+
+**清数据必须含 `data_de`**：只删 `dataDir` 时 BDInstall 的 `iid/device_id` 仍保留，
+新 SSAID/serial 会被旧安装标识关联，`bookmall/tab` 仍可能 110；同时清 `data_de`
+并删除 `.vt_identity_salt` 后才算新身份。高频冷启动/直接拉起 Activity 会加速身份被标记，
+最终验证应使用新身份并减少启动次数。
 
 ## 4. 目标应用阻塞项
 
@@ -834,7 +861,8 @@ MuMu 实例 0（SM-S9110，旧 profile）与实例 1（23127PN0CC，新 profile�
   PID stop/relaunch 110=0，第 4 次启动出现 1 次 `bookmall/tab` `ILLEGAL_ACCESS`（Toast 一闪）。
   说明服务端拒绝是触发式/环境相关，不能承诺“永不弹提示”；
 - **剩余阻塞：服务端风险状态**——一次会话后 install_id/设备维度可能被标记，
-  下一次启动会被 `当前版本不安全` 拦截；清空 Guest 数据可恢复首会话可用状态；
+  下一次启动会被 `当前版本不安全` 拦截；清空 Guest 数据（含 `data_de` 与身份 salt）
+  可恢复首会话可用状态；
   清除 cookie 实测**不能**恢复，说明不只是 cookie 层状态；
 - 账号登录与支付链路、长时间稳定性、子进程 Provider/Receiver、DRM/版权视频同样未验证；
 - 这两款应用大量使用 Tinker/MuteApplication、Lego 启动任务与多进程，版本升级后需重新回归；

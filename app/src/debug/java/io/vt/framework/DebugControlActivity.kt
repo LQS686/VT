@@ -94,6 +94,10 @@ class DebugControlActivity : Activity() {
                             GuestLauncher(this@DebugControlActivity, store).stop(guest)
                             Thread.sleep(800)
                             java.io.File(guest.dataDir).deleteRecursively()
+                            guest.deviceProtectedDataDir.takeIf { it.isNotBlank() }?.let {
+                                java.io.File(it).deleteRecursively()
+                                java.io.File(it).mkdirs()
+                            }
                             store.ensureGuestLayout(guest)
                             "cleared ${guest.label}"
                         }

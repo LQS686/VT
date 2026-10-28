@@ -151,6 +151,8 @@ object GuestRuntime {
                 installBytedanceDiagnostics(it)
                 hookDragonNetworkDiagnostics(it)
                 hookDeviceIdentity(it)
+                hookClipboardPackage(it, host.packageName)
+                hookImeEditorPackage(it, host.packageName)
             }
         } catch (t: Throwable) {
             XposedLog.log("GuestSession 初始化失败")
@@ -529,6 +531,85 @@ object GuestRuntime {
             XposedLog.log("VT-ID oaid class=$className methods=${methods.size} hooks=$oaidHooks")
         }
         XposedLog.log("VT-ID hooks installed: oaid=$oaidHooks")
+    }
+
+    /**
+     * 剪贴板 IPC 用宿主包名校验调用 UID；Guest 包名属于宿主 UID 之外，
+     * 输入框聚焦触发 canPaste 时会抛 SecurityException。只替换包名字符串参数。
+     */
+    private fun hookClipboardPackage(current: GuestSession, hostPackage: String) {
+        val proxy = runCatching {
+            Class.forName("android.content.IClipboard\$Stub\$Proxy")
+        }.getOrNull() ?: return
+        var hooks = 0
+        val hook = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                for (i in param.args.indices) {
+                    if (param.args[i] == current.record.sourcePackage) {
+                        param.args[i] = hostPackage
+                    }
+                }
+            }
+        }
+        for (method in proxy.declaredMethods) {
+            if (method.parameterTypes.none { it == String::class.java }) continue
+            hooks += runCatching {
+                XposedBridge.hookMethod(method, hook)
+                1
+            }.getOrDefault(0)
+        }
+        XposedLog.log("VT-CLIP $hostPackage hooks=$hooks")
+    }
+
+    /**
+     * IMMS 用 editorInfo.packageName 校验调用 UID；Guest 包名属于真机原应用 UID，
+     * 会被以 INVALID_PACKAGE_NAME 拒绝。仅在 startInput 的 Binder 调用期间
+     * 换成宿主包名，调用后恢复，不改 App 自身看到的包名。
+     */
+    private fun hookImeEditorPackage(current: GuestSession, hostPackage: String) {
+        if (current.record.sourcePackage != "com.phoenix.read") return
+        val saved = ThreadLocal.withInitial {
+            ArrayDeque<Pair<android.view.inputmethod.EditorInfo, String>>()
+        }
+        var hooks = 0
+        for (className in listOf(
+            "com.android.internal.inputmethod.IInputMethodManagerGlobalInvoker",
+            "android.view.inputmethod.IInputMethodManagerGlobalInvoker"
+        )) {
+            val cls = runCatching { Class.forName(className) }.getOrNull() ?: continue
+            for (method in cls.declaredMethods) {
+                if (method.name != "startInputOrWindowGainedFocus" &&
+                    method.name != "startInputOrWindowGainedFocusAsync"
+                ) continue
+                val index = method.parameterTypes.indexOfFirst {
+                    it.name == "android.view.inputmethod.EditorInfo"
+                }
+                if (index < 0) continue
+                hooks += runCatching {
+                    XposedBridge.hookMethod(
+                        method,
+                        object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                                val info = param.args.getOrNull(index)
+                                    as? android.view.inputmethod.EditorInfo ?: return
+                                if (info.packageName != current.record.sourcePackage) return
+                                saved.get().addLast(info to info.packageName)
+                                info.packageName = hostPackage
+                            }
+
+                            override fun afterHookedMethod(param: MethodHookParam<*>) {
+                                val info = param.args.getOrNull(index)
+                                    as? android.view.inputmethod.EditorInfo ?: return
+                                val pair = saved.get().removeLastOrNull() ?: return
+                                if (pair.first === info) info.packageName = pair.second
+                            }
+                        }
+                    )
+                    1
+                }.getOrDefault(0)
+            }
+        }
+        XposedLog.log("VT-IME editor package hooks=$hooks host=$hostPackage")
     }
 
     /**
