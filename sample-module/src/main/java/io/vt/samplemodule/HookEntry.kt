@@ -179,6 +179,166 @@ class HookEntry : IXposedHookLoadPackage {
         hookPiracyToast(lpparam)
         hookUnsafeText(lpparam)
         hookRpcHeaderDump(lpparam)
+        hookTtnetRequestInfo(lpparam)
+        hookFinalHeaders(lpparam)
+        hookRpcDeep(lpparam)
+    }
+
+    private val seenRpc = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    private fun describeValue(value: Any?, depth: Int): String {
+        if (value == null || depth > 2) return ""
+        return when (value) {
+            is String -> {
+                if (value.length in 1..400 &&
+                    (value.startsWith("http") || value.contains("argus", true) ||
+                        value.contains("medusa", true) || value.contains("ladon", true) ||
+                        value.contains("cookie", true) || value.startsWith("x-"))) {
+                    "s=${value.take(300)}"
+                } else ""
+            }
+            is Map<*, *> -> {
+                val keys = value.keys.take(40).joinToString(",") { it?.toString().orEmpty() }
+                val lens = value.entries.take(40).joinToString(",") {
+                    val v = it.value
+                    val len = when (v) { is String -> v.length; is ByteArray -> v.size; else -> -1 }
+                    "${it.key}:$len"
+                }
+                "map[$keys]($lens)"
+            }
+            is Collection<*> -> {
+                val items = value.take(20).mapNotNull {
+                    describeValue(it, depth + 1).takeIf { s -> s.isNotEmpty() }
+                }
+                if (items.isEmpty()) "" else "list(${items.joinToString("|")})"
+            }
+            is ByteArray -> "bytes:${value.size}"
+            else -> {
+                val name = value.javaClass.name
+                if (!name.startsWith("com.bytedance.rpc.transport") &&
+                    !name.startsWith("com.ttnet.org.chromium.net.impl") &&
+                    !name.startsWith("com.bytedance.ttnet")) {
+                    return ""
+                }
+                val sb = StringBuilder("obj(${name.substringAfterLast('.')}){")
+                var fields = 0
+                var type: Class<*>? = value.javaClass
+                while (type != null && type != Any::class.java && fields < 30) {
+                    for (field in type.declaredFields) {
+                        if (fields >= 30) break
+                        fields++
+                        runCatching {
+                            field.isAccessible = true
+                            val v = field.get(value)
+                            val d = describeValue(v, depth + 1)
+                            if (d.isNotEmpty()) sb.append(field.name).append('=').append(d).append(' ')
+                        }
+                    }
+                    type = type.superclass
+                }
+                sb.append('}')
+                if (sb.length > 8) sb.toString() else ""
+            }
+        }
+    }
+
+    // 浅层反射观测 RPC/TTNet 传输对象，找出最终 URL/Header 与实际安全头。
+    private fun hookRpcDeep(lpparam: XC_LoadPackage.LoadPackageParam) {
+        val targets = listOf(
+            "com.bytedance.rpc.transport.ttnet.a",
+            "com.bytedance.rpc.transport.ttnet.b",
+            "com.bytedance.rpc.transport.ttnet.c",
+            "com.bytedance.rpc.transport.ttnet.d",
+            "com.bytedance.rpc.transport.TTNetTransportClientFactory",
+            "com.ttnet.org.chromium.net.impl.CronetUrlRequest"
+        )
+        for (className in targets) {
+            runCatching {
+                val cls = XposedHelpers.findClass(className, lpparam.classLoader)
+                val hook = object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam<*>) {
+                        if (seenRpc.size >= 200) return
+                        val sb = StringBuilder()
+                        val a = describeValue(param.thisObject, 0)
+                        if (a.isNotEmpty()) sb.append("this=$a ")
+                        param.args.forEachIndexed { i, arg ->
+                            val d = describeValue(arg, 0)
+                            if (d.isNotEmpty()) sb.append("arg$i=$d ")
+                        }
+                        val r = describeValue(param.result, 0)
+                        if (r.isNotEmpty()) sb.append("ret=$r")
+                        if (sb.contains("http") || sb.contains("argus", true) ||
+                            sb.contains("medusa", true) || sb.contains("ladon", true) ||
+                            sb.contains("cookie", true)
+                        ) {
+                            val key = "${param.method.name}:${sb.hashCode()}"
+                            if (seenRpc.add(key)) {
+                                XposedBridge.log("VT-RPC ${className.substringAfterLast('.')}.${param.method.name} ${sb.toString().take(1800)}")
+                            }
+                        }
+                    }
+                }
+                var hooks = 0
+                var type: Class<*>? = cls
+                val seenMethods = HashSet<String>()
+                while (type != null && type != Any::class.java) {
+                    for (method in type.declaredMethods) {
+                        if (!seenMethods.add(method.name + method.parameterTypes.joinToString { it.name })) continue
+                        if (method.name.contains("toString") || method.name.contains("hashCode")) continue
+                        runCatching { XposedBridge.hookMethod(method, hook); hooks++ }
+                    }
+                    type = type.superclass
+                }
+                XposedBridge.log("VT-RPC $className hooks=$hooks")
+            }.onFailure { XposedBridge.log("VT-RPC $className failed: $it") }
+        }
+    }
+
+    private val seenFinal = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    // 只读观测：记录 OkHttp 链路的最终请求头（含内层拦截器后置的 x-* 安全头）。
+    private fun hookFinalHeaders(lpparam: XC_LoadPackage.LoadPackageParam) {
+        for (className in listOf(
+            "okhttp3.internal.http.RealInterceptorChain",
+            "com.bytedance.frameworks.baselib.network.http.ok3.impl.RealInterceptorChain"
+        )) {
+            runCatching {
+                val cls = XposedHelpers.findClass(className, lpparam.classLoader)
+                val hooks = XposedBridge.hookAllMethods(
+                    cls,
+                    "proceed",
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                            if (seenFinal.size >= 160) return
+                            val request = param.args.firstOrNull() ?: return
+                            val url = runCatching {
+                                XposedHelpers.callMethod(request, "url").toString()
+                            }.getOrNull() ?: return
+                            val summary = runCatching {
+                                val headers = XposedHelpers.callMethod(request, "headers")
+                                val size = XposedHelpers.callMethod(headers, "size") as Int
+                                val sb = StringBuilder()
+                                for (i in 0 until size) {
+                                    val name = XposedHelpers.callMethod(headers, "name", i) as String
+                                    val value = XposedHelpers.callMethod(headers, "value", i) as String
+                                    sb.append(name).append('=').append(value.length).append(' ')
+                                }
+                                sb.toString()
+                            }.getOrDefault("")
+                            if (url.contains("bookmall") || summary.contains("argus", true) ||
+                                summary.contains("medusa", true) || summary.contains("ladon", true)
+                            ) {
+                                val key = "final|${url.substringBefore('?')}|$summary"
+                                if (seenFinal.add(key)) {
+                                    XposedBridge.log("VT-FINALHDR $url [${summary.take(1500)}]")
+                                }
+                            }
+                        }
+                    }
+                )
+                XposedBridge.log("VT-BLOCK $className hooks=$hooks")
+            }.onFailure { XposedBridge.log("VT-BLOCK $className failed: $it") }
+        }
     }
 
     private val seenUnsafeText = java.util.Collections.synchronizedSet(HashSet<String>())
@@ -209,7 +369,7 @@ class HookEntry : IXposedHookLoadPackage {
 
     private val seenHdr = java.util.Collections.synchronizedSet(HashSet<String>())
 
-    // 只读对比：记录 bookmall RPC 在 Retrofit 构建时的头部，找出与成功请求的差异。
+    // 只读观测：记录所有 Retrofit/OkHttp 请求路径；重点接口附带头部名称与长度。
     private fun hookRpcHeaderDump(lpparam: XC_LoadPackage.LoadPackageParam) {
         runCatching {
             val cls = XposedHelpers.findClass(
@@ -221,31 +381,121 @@ class HookEntry : IXposedHookLoadPackage {
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam<*>) {
                         val builder = param.thisObject ?: return
+                        if (seenHdr.size >= 240) return
                         val url = XposedHelpers.getObjectField(builder, "url") as? String
                             ?: return
-                        if (!url.contains("reading.snssdk.com") || !url.contains("bookmall")) {
-                            return
+                        val method = runCatching {
+                            XposedHelpers.getObjectField(builder, "method") as? String
+                        }.getOrNull().orEmpty()
+                        val path = url.substringBefore('?')
+                        val interesting = path.contains("bookmall") || path.contains("reader") ||
+                            path.contains("user/") || path.contains("crypt") ||
+                            path.contains("applog") || path.contains("sec") ||
+                            path.contains("device") || path.contains("install")
+                        val sb = StringBuilder("VT-REQ $method $path")
+                        if (interesting) {
+                            val headers = XposedHelpers.getObjectField(builder, "headers")
+                                as? List<*> ?: emptyList<Any>()
+                            sb.append(" headers=[")
+                            for (h in headers) {
+                                val name = runCatching {
+                                    XposedHelpers.callMethod(h, "getName") as? String
+                                }.getOrNull() ?: continue
+                                val value = runCatching {
+                                    XposedHelpers.callMethod(h, "getValue") as? String
+                                }.getOrNull() ?: continue
+                                sb.append(name).append('=').append(value.length).append(' ')
+                            }
+                            sb.append(']')
                         }
-                        val headers = XposedHelpers.getObjectField(builder, "headers")
-                            as? List<*> ?: return
-                        val sb = StringBuilder()
-                        for (h in headers) {
-                            val name = runCatching {
-                                XposedHelpers.callMethod(h, "getName") as? String
-                            }.getOrNull() ?: continue
-                            val value = runCatching {
-                                XposedHelpers.callMethod(h, "getValue") as? String
-                            }.getOrNull() ?: continue
-                            sb.append(name).append('=').append(value.length).append(' ')
+                        val key = "$method|$path"
+                        if (seenHdr.add(key)) {
+                            XposedBridge.log(sb.toString())
                         }
-                        if (seenHdr.add("$url|$sb")) {
-                            XposedBridge.log("VT-HDR $url $sb")
+                        if (path.contains("device_register") && seenBody.add(path)) {
+                            dumpRequestBody(builder, path)
                         }
                     }
                 }
             )
             XposedBridge.log("VT-HDR hooks=${hooks.size}")
         }.onFailure { XposedBridge.log("VT-HDR hook failed: $it") }
+    }
+
+    private val seenBody = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    // 只对 device_register 这类关键上报做只读 body 采样。
+    private fun dumpRequestBody(builder: Any, path: String) {
+        runCatching {
+            val body = XposedHelpers.getObjectField(builder, "body") ?: return
+            val length = runCatching {
+                XposedHelpers.callMethod(body, "contentLength") as Long
+            }.getOrDefault(-1L)
+            if (length > 300_000L) return
+            val cls = body.javaClass
+            val sb = StringBuilder("VT-BODY $path class=${cls.name} len=$length ")
+            var dumped = false
+            var type: Class<*>? = cls
+            while (type != null && type != Any::class.java && !dumped) {
+                for (field in type.declaredFields) {
+                    runCatching {
+                        field.isAccessible = true
+                        when (val value = field.get(body)) {
+                            is ByteArray -> {
+                                sb.append("array${field.name}=${value.size}:")
+                                if (value.size <= 4096) {
+                                    val text = String(value, Charsets.UTF_8)
+                                    val printable = text.count { it.code in 32..126 || it == '\n' || it == '\r' }
+                                    if (printable * 10 >= text.length * 7) {
+                                        sb.append(text)
+                                    } else {
+                                        sb.append(value.take(200).joinToString("") { "%02x".format(it) })
+                                    }
+                                }
+                                dumped = true
+                            }
+                            is String -> {
+                                if (value.length > 8) {
+                                    sb.append("str${field.name}=${value.take(1200)}")
+                                    dumped = true
+                                }
+                            }
+                            is List<*> -> {
+                                if (value.isNotEmpty() && value.all { it is String }) {
+                                    sb.append("list${field.name}=${value.joinToString("&").take(1200)}")
+                                    dumped = true
+                                }
+                            }
+                        }
+                    }
+                }
+                type = type.superclass
+            }
+            XposedBridge.log(sb.toString().take(2000))
+        }.onFailure { XposedBridge.log("VT-BODY dump failed: $it") }
+    }
+
+    private val seenTtnetInfo = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    private fun hookTtnetRequestInfo(lpparam: XC_LoadPackage.LoadPackageParam) {
+        runCatching {
+            val cls = XposedHelpers.findClass(
+                "com.bytedance.ttnet.http.HttpRequestInfo", lpparam.classLoader
+            )
+            val hook = object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam<*>) {
+                    val text = param.result?.toString() ?: return
+                    if (!text.contains("http")) return
+                    val short = text.take(400)
+                    if (seenTtnetInfo.size < 80 && seenTtnetInfo.add(short)) {
+                        XposedBridge.log("VT-TTNET-INFO $short")
+                    }
+                }
+            }
+            val a = XposedBridge.hookAllConstructors(cls, hook).size
+            val b = XposedBridge.hookAllMethods(cls, "toString", hook).size
+            XposedBridge.log("VT-TTNET-INFO hooks=$a/$b")
+        }.onFailure { XposedBridge.log("VT-TTNET-INFO hook failed: $it") }
     }
 
     private fun hookPiracyToast(lpparam: XC_LoadPackage.LoadPackageParam) {

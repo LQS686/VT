@@ -98,6 +98,22 @@ class DebugControlActivity : Activity() {
                             "cleared ${guest.label}"
                         }
                     }
+                    "dumplog" -> {
+                        val dst = java.io.File(getExternalFilesDir(null), "diag").apply { mkdirs() }
+                        java.io.File(filesDir, "logs").listFiles()?.forEach { file ->
+                            runCatching {
+                                file.copyTo(java.io.File(dst, file.name), overwrite = true)
+                            }
+                        }
+                        for (name in listOf("vt_guests.json", "vt_modules.json")) {
+                            java.io.File(filesDir, name).takeIf { it.isFile }?.let { file ->
+                                runCatching {
+                                    file.copyTo(java.io.File(dst, name), overwrite = true)
+                                }
+                            }
+                        }
+                        "dumped to ${dst.absolutePath}"
+                    }
                     "launch" -> {
                         val guest = store.findBySourcePackage(pkg) ?: store.getById(pkg)
                         val activityClass = intent.getStringExtra("class")

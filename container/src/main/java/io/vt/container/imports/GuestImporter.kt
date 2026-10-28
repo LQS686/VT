@@ -248,19 +248,56 @@ class GuestImporter(
                 false, guest.versionName, null, "真机中未安装 ${guest.sourcePackage}，无法检查更新"
             )
         val newer = info.longVersionCode > guest.versionCode
+        val moved = installPathMoved(guest, info)
         UpdateStatus(
-            updateAvailable = newer,
+            updateAvailable = newer || moved,
             installedVersionName = guest.versionName,
             sourceVersionName = info.versionName,
-            message = if (newer) "发现新版本 ${info.versionName}" else "已是最新版本"
+            message = when {
+                newer -> "发现新版本 ${info.versionName}"
+                moved -> "真机安装路径已变化，将刷新导入"
+                else -> "已是最新版本"
+            }
         )
     }
 
     suspend fun updateFromDevice(guest: GuestRecord): GuestRecord? {
         val installed = runCatching { pm.getPackageInfo(guest.sourcePackage, 0) }.getOrNull()
             ?: return null
-        if (installed.longVersionCode <= guest.versionCode) return null
+        // 同版本重装（adb install -r、商店原地修复）都会换 /data/app 路径。
+        // 旧路径失效后 PM 视图与 APK 自检会指向不存在的文件，判为环境异常。
+        if (installed.longVersionCode <= guest.versionCode && !installPathMoved(guest, installed)) {
+            return null
+        }
         return importInstalled(guest.sourcePackage)
+    }
+
+    private fun installPathMoved(guest: GuestRecord, installed: PackageInfo): Boolean {
+        val source = installed.applicationInfo?.sourceDir ?: return false
+        if (source != guest.installedSourceDir) return true
+        val recorded = guest.installedSourceDir ?: return true
+        return !File(recorded).isFile
+    }
+
+    /**
+     * 启动前的轻量自愈：版本未变但真机 APK 路径已变化时，只刷新身份路径，
+     * 不重新复制 APK（DexClassLoader 会直接使用真机安装包）。
+     */
+    fun refreshInstalledPaths(guest: GuestRecord): GuestRecord {
+        val info = runCatching { pm.getPackageInfo(guest.sourcePackage, 0) }.getOrNull()
+            ?: return guest
+        val app = info.applicationInfo ?: return guest
+        if (!installPathMoved(guest, info)) return guest
+        if (info.longVersionCode != guest.versionCode) return guest
+        guest.installedSourceDir = app.sourceDir
+        guest.installedSplitSourceDirs = app.splitSourceDirs?.toMutableList() ?: mutableListOf()
+        guest.installedNativeLibDir = app.nativeLibraryDir
+        guest.firstInstallTime = info.firstInstallTime
+        guest.lastUpdateTime = info.lastUpdateTime
+        guest.updatedAt = System.currentTimeMillis()
+        store.upsert(guest)
+        XposedLog.log("刷新安装路径: ${guest.sourcePackage} -> ${app.sourceDir}")
+        return guest
     }
 
     /**

@@ -6,6 +6,7 @@ import android.content.Intent
 import io.vt.container.data.GuestRecord
 import io.vt.container.data.GuestStore
 import io.vt.container.data.LaunchOutcome
+import io.vt.container.imports.GuestImporter
 import io.vt.container.runtime.GuestSession
 import io.vt.xposed.XposedLog
 
@@ -16,19 +17,22 @@ class GuestLauncher(
     private val prefs = context.getSharedPreferences("vt_slots", Context.MODE_PRIVATE)
 
     fun launch(guest: GuestRecord, activityClass: String? = null): LaunchOutcome {
-        val launcher = activityClass ?: guest.launcherActivity
+        val refreshed = runCatching {
+            GuestImporter(context, store).refreshInstalledPaths(guest)
+        }.getOrDefault(guest)
+        val launcher = activityClass ?: refreshed.launcherActivity
             ?: return LaunchOutcome.Failure("该应用没有可启动的 Activity")
-        val slot = acquireSlot(guest.id)
+        val slot = acquireSlot(refreshed.id)
             ?: return LaunchOutcome.Failure("两个容器进程都在运行其他应用，请先重启框架或等待应用退出")
         val stub = "io.vt.container.stub.StubStandard$slot"
         val intent = Intent()
             .setClassName(context.packageName, stub)
-            .putExtra(GuestSession.EXTRA_GUEST_ID, guest.id)
+            .putExtra(GuestSession.EXTRA_GUEST_ID, refreshed.id)
             .putExtra(GuestSession.EXTRA_GUEST_CLASS, launcher)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
             context.startActivity(intent)
-            XposedLog.log("启动 ${guest.label} -> slot=$slot ($launcher)")
+            XposedLog.log("启动 ${refreshed.label} -> slot=$slot ($launcher)")
             LaunchOutcome.Success
         } catch (t: Throwable) {
             XposedLog.log("启动失败: $t")

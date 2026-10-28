@@ -4,10 +4,14 @@
 #include <dirent.h>
 #include <elf.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <link.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unwind.h>
 #include <unistd.h>
 
@@ -117,11 +121,58 @@ std::atomic<int> g_trace_getuid{0};
 std::string g_env_host_pkg;
 std::string g_env_guest_pkg;
 std::string g_env_real_apk;
+std::string g_env_actual_data;
+std::string g_env_actual_device;
+std::string g_env_actual_external;
+std::string g_env_visible_data;
+std::string g_env_visible_device;
+std::string g_env_visible_external;
 std::atomic<bool> g_env_shim{false};
 bool g_env_apk_spoof = true;
 bool g_readlink_hooked = false;
 bool g_openat_hooked = false;
 bool g_open_hooked = false;
+bool g_fopen_hooked = false;
+bool g_open64_hooked = false;
+bool g_openat64_hooked = false;
+bool g_fopen64_hooked = false;
+bool g_readlinkat_hooked = false;
+bool g_stat_hooked = false;
+bool g_lstat_hooked = false;
+bool g_access_hooked = false;
+bool g_opendir_hooked = false;
+bool g_faccessat_hooked = false;
+bool g_mkdir_hooked = false;
+bool g_rename_hooked = false;
+bool g_unlink_hooked = false;
+bool g_rmdir_hooked = false;
+bool g_chmod_hooked = false;
+bool g_truncate_hooked = false;
+bool g_realpath_hooked = false;
+bool g_statfs_hooked = false;
+bool g_statvfs_hooked = false;
+bool g_utimensat_hooked = false;
+bool g_dl_iterate_hooked = false;
+std::vector<void *> g_hooked_targets;
+std::unordered_map<std::string, std::string> g_device_props;
+bool g_prop_hooked = false;
+int (*orig_system_property_get)(const char *, char *) = nullptr;
+
+int trace_system_property_get(const char *name, char *value) {
+    if (name != nullptr) {
+        auto found = g_device_props.find(name);
+        if (found != g_device_props.end()) {
+            if (value == nullptr) return static_cast<int>(found->second.size());
+            size_t length = found->second.size();
+            if (length > 91) length = 91;  // PROP_VALUE_MAX - 1
+            memcpy(value, found->second.data(), length);
+            value[length] = '\0';
+            return static_cast<int>(length);
+        }
+    }
+    return orig_system_property_get != nullptr
+            ? orig_system_property_get(name, value) : -1;
+}
 
 bool TraceInteresting(const char *s) {
     if (s == nullptr || *s == '\0') return false;
@@ -159,6 +210,10 @@ void TraceCaller(void *returnAddress, char *out, size_t size) {
 }
 
 bool IsGuestNativeCaller(void *returnAddress);
+bool IsMapsPath(const char *path);
+FILE *FilterMapsFopen(const char *path, const char *mode);
+const char *TranslatePath(const char *path, std::string &storage);
+ssize_t SpoofReadlinkResult(const char *path, char *buf, size_t size, ssize_t result);
 
 uid_t (*orig_getuid)() = nullptr;
 uid_t trace_getuid() {
@@ -174,12 +229,18 @@ uid_t trace_getuid() {
 
 FILE *(*orig_fopen)(const char *, const char *) = nullptr;
 FILE *trace_fopen(const char *path, const char *mode) {
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    if (g_env_shim.load() && IsMapsPath(real)) {
+        FILE *filtered = FilterMapsFopen(real, mode);
+        if (filtered != nullptr) return filtered;
+    }
     if (TraceInteresting(path)) {
         char caller[256];
         TraceCaller(__builtin_return_address(0), caller, sizeof(caller));
         TraceLine("fopen %s mode=%s caller=%s\n", path, mode != nullptr ? mode : "", caller);
     }
-    return orig_fopen != nullptr ? orig_fopen(path, mode) : nullptr;
+    return orig_fopen != nullptr ? orig_fopen(real, mode) : nullptr;
 }
 
 int (*orig_stat)(const char *, struct stat *) = nullptr;
@@ -189,7 +250,9 @@ int trace_stat(const char *path, struct stat *buf) {
         TraceCaller(__builtin_return_address(0), caller, sizeof(caller));
         TraceLine("stat %s caller=%s\n", path, caller);
     }
-    return orig_stat != nullptr ? orig_stat(path, buf) : -1;
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    return orig_stat != nullptr ? orig_stat(real, buf) : -1;
 }
 
 int (*orig_lstat)(const char *, struct stat *) = nullptr;
@@ -199,7 +262,9 @@ int trace_lstat(const char *path, struct stat *buf) {
         TraceCaller(__builtin_return_address(0), caller, sizeof(caller));
         TraceLine("lstat %s caller=%s\n", path, caller);
     }
-    return orig_lstat != nullptr ? orig_lstat(path, buf) : -1;
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    return orig_lstat != nullptr ? orig_lstat(real, buf) : -1;
 }
 
 int (*orig_access)(const char *, int) = nullptr;
@@ -209,12 +274,18 @@ int trace_access(const char *path, int mode) {
         TraceCaller(__builtin_return_address(0), caller, sizeof(caller));
         TraceLine("access %s mode=%d caller=%s\n", path, mode, caller);
     }
-    return orig_access != nullptr ? orig_access(path, mode) : -1;
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    return orig_access != nullptr ? orig_access(real, mode) : -1;
 }
+
+ssize_t SpoofReadlinkResult(const char *path, char *buf, size_t size, ssize_t result);
 
 ssize_t (*orig_readlink)(const char *, char *, size_t) = nullptr;
 ssize_t trace_readlink(const char *path, char *buf, size_t size) {
-    ssize_t result = orig_readlink != nullptr ? orig_readlink(path, buf, size) : -1;
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    ssize_t result = orig_readlink != nullptr ? orig_readlink(real, buf, size) : -1;
     if (result > 0 && buf != nullptr && size > 0) {
         size_t len = static_cast<size_t>(result) < size ? static_cast<size_t>(result) : size - 1;
         char target[256];
@@ -226,19 +297,8 @@ ssize_t trace_readlink(const char *path, char *buf, size_t size) {
             TraceCaller(__builtin_return_address(0), caller, sizeof(caller));
             TraceLine("readlink %s -> %s caller=%s\n", path, target, caller);
         }
-        if (g_env_shim.load() && g_env_apk_spoof && strstr(path, "/fd/") != nullptr) {
-            std::string real(target);
-            if (real.find(g_env_host_pkg) != std::string::npos &&
-                real.find(".apk") != std::string::npos && !g_env_real_apk.empty()) {
-                if (g_env_real_apk.size() < size) {
-                    memcpy(buf, g_env_real_apk.data(), g_env_real_apk.size());
-                    TraceLine("readlink spoof apk %s -> %s\n", path, g_env_real_apk.c_str());
-                    return static_cast<ssize_t>(g_env_real_apk.size());
-                }
-            }
-        }
     }
-    return result;
+    return SpoofReadlinkResult(path, buf, size, result);
 }
 
 DIR *(*orig_opendir)(const char *) = nullptr;
@@ -248,7 +308,9 @@ DIR *trace_opendir(const char *path) {
         TraceCaller(__builtin_return_address(0), caller, sizeof(caller));
         TraceLine("opendir %s caller=%s\n", path, caller);
     }
-    return orig_opendir != nullptr ? orig_opendir(path) : nullptr;
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    return orig_opendir != nullptr ? orig_opendir(real) : nullptr;
 }
 
 int (*orig_system)(const char *) = nullptr;
@@ -271,11 +333,19 @@ FILE *trace_popen(const char *command, const char *mode) {
     return orig_popen != nullptr ? orig_popen(command, mode) : nullptr;
 }
 
+bool EndsWith(const char *value, const char *suffix) {
+    if (value == nullptr || suffix == nullptr) return false;
+    size_t value_len = strlen(value);
+    size_t suffix_len = strlen(suffix);
+    return value_len >= suffix_len && strcmp(value + value_len - suffix_len, suffix) == 0;
+}
+
 bool IsMapsPath(const char *path) {
     if (path == nullptr) return false;
     size_t len = strlen(path);
     if (len < 6 || strncmp(path, "/proc/", 6) != 0) return false;
-    return len >= 5 && strcmp(path + len - 5, "/maps") == 0;
+    return EndsWith(path, "/maps") || EndsWith(path, "/smaps") ||
+           EndsWith(path, "/smaps_rollup");
 }
 
 bool IsGuestNativeCaller(void *returnAddress) {
@@ -300,8 +370,77 @@ void ReplaceAll(std::string &value, const std::string &from, const std::string &
     }
 }
 
+bool ReplacePrefix(std::string &value, const std::string &from, const std::string &to) {
+    if (from.empty() || value.size() < from.size() ||
+        value.compare(0, from.size(), from) != 0) {
+        return false;
+    }
+    value = to + value.substr(from.size());
+    return true;
+}
+
+// App 看到的是真实安装形态的路径；落盘前翻译回容器私有目录。
+const char *TranslatePath(const char *path, std::string &storage) {
+    if (path == nullptr || !g_env_shim.load()) return path;
+    std::string value(path);
+    if (ReplacePrefix(value, g_env_visible_external, g_env_actual_external) ||
+        ReplacePrefix(value, g_env_visible_device, g_env_actual_device) ||
+        ReplacePrefix(value, g_env_visible_data, g_env_actual_data) ||
+        ReplacePrefix(value, "/data/data/" + g_env_guest_pkg, g_env_actual_data)) {
+        storage = std::move(value);
+        return storage.c_str();
+    }
+    return path;
+}
+
+bool MapContainerPath(const std::string &input, std::string &output) {
+    output = input;
+    if (!g_env_shim.load()) return false;
+    // external 位于 dataDir 之下，必须先于 dataDir 匹配。
+    if (ReplacePrefix(output, g_env_actual_external, g_env_visible_external)) return true;
+    if (ReplacePrefix(output, g_env_actual_data, g_env_visible_data)) return true;
+    if (ReplacePrefix(output, g_env_actual_device, g_env_visible_device)) return true;
+    if (!g_env_host_pkg.empty() && !g_env_guest_pkg.empty()) {
+        std::string hostGuestData =
+                "/data/data/" + g_env_host_pkg + "/files/guests/" + g_env_guest_pkg;
+        std::string hostGuestUser =
+                "/data/user/0/" + g_env_host_pkg + "/files/guests/" + g_env_guest_pkg;
+        if (ReplacePrefix(output, hostGuestData, g_env_visible_data)) return true;
+        if (ReplacePrefix(output, hostGuestUser, g_env_visible_data)) return true;
+    }
+    return output != input;
+}
+
+ssize_t SpoofReadlinkResult(const char *path, char *buf, size_t size, ssize_t result) {
+    if (result <= 0 || buf == nullptr || size == 0 || !g_env_shim.load()) return result;
+    std::string target(buf, static_cast<size_t>(result) < size
+                                ? static_cast<size_t>(result) : size);
+    std::string mapped;
+    if (MapContainerPath(target, mapped)) {
+        if (mapped.size() <= size) {
+            memcpy(buf, mapped.data(), mapped.size());
+            TraceLine("readlink map %s -> %s\n", path, mapped.c_str());
+            return static_cast<ssize_t>(mapped.size());
+        }
+        memcpy(buf, mapped.data(), size);
+        TraceLine("readlink map truncated %s\n", path);
+        return static_cast<ssize_t>(size);
+    }
+    if (g_env_apk_spoof && strstr(path, "/fd/") != nullptr &&
+        target.find(g_env_host_pkg) != std::string::npos &&
+        target.find(".apk") != std::string::npos && !g_env_real_apk.empty()) {
+        if (g_env_real_apk.size() < size) {
+            memcpy(buf, g_env_real_apk.data(), g_env_real_apk.size());
+            TraceLine("readlink spoof apk %s -> %s\n", path, g_env_real_apk.c_str());
+            return static_cast<ssize_t>(g_env_real_apk.size());
+        }
+    }
+    return result;
+}
+
 std::string FilterMaps(const std::string &data) {
-    const std::string guestRoot = "/data/user/0/" + g_env_guest_pkg;
+    const std::string guestRoot = g_env_visible_data.empty()
+            ? "/data/user/0/" + g_env_guest_pkg : g_env_visible_data;
     const std::string hostData = "/data/data/" + g_env_host_pkg;
     const std::string hostUser = "/data/user/0/" + g_env_host_pkg;
     const std::string guestData = hostData + "/files/guests/" + g_env_guest_pkg;
@@ -319,6 +458,9 @@ std::string FilterMaps(const std::string &data) {
             start = end;
             continue;
         }
+        if (!g_env_actual_external.empty()) ReplaceAll(line, g_env_actual_external, g_env_visible_external);
+        if (!g_env_actual_device.empty()) ReplaceAll(line, g_env_actual_device, g_env_visible_device);
+        if (!g_env_actual_data.empty()) ReplaceAll(line, g_env_actual_data, g_env_visible_data);
         ReplaceAll(line, guestData, guestRoot);
         ReplaceAll(line, guestUser, guestRoot);
         result += line;
@@ -351,28 +493,219 @@ int FilterMapsFd(int fd, const char *path) {
     return memfd;
 }
 
+// fopen/fopen64 无法直接替换 fd，返回过滤后的内存文件而不是原文件。
+FILE *FilterMapsFopen(const char *path, const char *mode) {
+    (void) mode;
+    int fd = static_cast<int>(syscall(SYS_openat, AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0));
+    if (fd < 0) return nullptr;
+    int filtered = FilterMapsFd(fd, path);
+    if (filtered < 0) return nullptr;
+    FILE *fp = fdopen(filtered, "r");
+    if (fp == nullptr) close(filtered);
+    return fp;
+}
+
 int (*orig_openat)(int, const char *, int, mode_t) = nullptr;
 int trace_openat(int dirfd, const char *path, int flags, mode_t mode) {
-    int fd = orig_openat != nullptr ? orig_openat(dirfd, path, flags, mode) : -1;
-    if (fd >= 0 && g_env_shim.load() && IsMapsPath(path)) {
-        int filtered = FilterMapsFd(fd, path);
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    int fd = orig_openat != nullptr ? orig_openat(dirfd, real, flags, mode) : -1;
+    if (fd >= 0 && g_env_shim.load() && IsMapsPath(real)) {
+        int filtered = FilterMapsFd(fd, real);
         if (filtered >= 0) return filtered;
-        TraceLine("maps filter fallback %s\n", path);
-        fd = static_cast<int>(orig_openat(dirfd, path, flags, mode));
+        TraceLine("maps filter fallback %s\n", real);
+        fd = static_cast<int>(orig_openat != nullptr ? orig_openat(dirfd, real, flags, mode) : -1);
     }
     return fd;
 }
 
 int (*orig_open)(const char *, int, mode_t) = nullptr;
 int trace_open(const char *path, int flags, mode_t mode) {
-    int fd = orig_open != nullptr ? orig_open(path, flags, mode) : -1;
-    if (fd >= 0 && g_env_shim.load() && IsMapsPath(path)) {
-        int filtered = FilterMapsFd(fd, path);
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    int fd = orig_open != nullptr ? orig_open(real, flags, mode) : -1;
+    if (fd >= 0 && g_env_shim.load() && IsMapsPath(real)) {
+        int filtered = FilterMapsFd(fd, real);
         if (filtered >= 0) return filtered;
-        TraceLine("maps filter fallback %s\n", path);
-        fd = static_cast<int>(orig_open != nullptr ? orig_open(path, flags, mode) : -1);
+        TraceLine("maps filter fallback %s\n", real);
+        fd = static_cast<int>(orig_open != nullptr ? orig_open(real, flags, mode) : -1);
     }
     return fd;
+}
+
+int (*orig_open64)(const char *, int, mode_t) = nullptr;
+int trace_open64(const char *path, int flags, mode_t mode) {
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    int fd = orig_open64 != nullptr ? orig_open64(real, flags, mode) : -1;
+    if (fd >= 0 && g_env_shim.load() && IsMapsPath(real)) {
+        int filtered = FilterMapsFd(fd, real);
+        if (filtered >= 0) return filtered;
+        fd = static_cast<int>(orig_open64 != nullptr ? orig_open64(real, flags, mode) : -1);
+    }
+    return fd;
+}
+
+int (*orig_openat64)(int, const char *, int, mode_t) = nullptr;
+int trace_openat64(int dirfd, const char *path, int flags, mode_t mode) {
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    int fd = orig_openat64 != nullptr ? orig_openat64(dirfd, real, flags, mode) : -1;
+    if (fd >= 0 && g_env_shim.load() && IsMapsPath(real)) {
+        int filtered = FilterMapsFd(fd, real);
+        if (filtered >= 0) return filtered;
+        fd = static_cast<int>(orig_openat64 != nullptr
+                ? orig_openat64(dirfd, real, flags, mode) : -1);
+    }
+    return fd;
+}
+
+FILE *(*orig_fopen64)(const char *, const char *) = nullptr;
+FILE *trace_fopen64(const char *path, const char *mode) {
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    if (g_env_shim.load() && IsMapsPath(real)) {
+        FILE *filtered = FilterMapsFopen(real, mode);
+        if (filtered != nullptr) return filtered;
+    }
+    return orig_fopen64 != nullptr ? orig_fopen64(real, mode) : nullptr;
+}
+
+ssize_t (*orig_readlinkat)(int, const char *, char *, size_t) = nullptr;
+ssize_t trace_readlinkat(int dirfd, const char *path, char *buf, size_t size) {
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    ssize_t result = orig_readlinkat != nullptr
+            ? orig_readlinkat(dirfd, real, buf, size) : -1;
+    return SpoofReadlinkResult(path, buf, size, result);
+}
+
+struct DlIterateArgs {
+    int (*callback)(struct dl_phdr_info *, size_t, void *);
+    void *data;
+};
+
+bool ShouldHideDlName(const char *name) {
+    if (name == nullptr || *name == '\0') return false;
+    if (!g_env_host_pkg.empty() && strstr(name, g_env_host_pkg.c_str()) != nullptr) return true;
+    return strstr(name, "libappcore") != nullptr || strstr(name, "lsplant") != nullptr ||
+           strstr(name, "xposed") != nullptr || strstr(name, "dobby") != nullptr;
+}
+
+int FilterDlCallback(struct dl_phdr_info *info, size_t size, void *data) {
+    auto *args = static_cast<DlIterateArgs *>(data);
+    if (info != nullptr && ShouldHideDlName(info->dlpi_name)) {
+        return 0;
+    }
+    return args->callback(info, size, args->data);
+}
+
+int (*orig_dl_iterate_phdr)(int (*)(struct dl_phdr_info *, size_t, void *), void *) = nullptr;
+int trace_dl_iterate_phdr(int (*callback)(struct dl_phdr_info *, size_t, void *), void *data) {
+    if (orig_dl_iterate_phdr == nullptr || callback == nullptr) return -1;
+    // 只过滤 Guest ARM 原生调用方；ART/framework 自身的枚举保持原样，避免影响运行时。
+    if (!g_env_shim.load() || !IsGuestNativeCaller(__builtin_return_address(0))) {
+        return orig_dl_iterate_phdr(callback, data);
+    }
+    DlIterateArgs args{callback, data};
+    return orig_dl_iterate_phdr(FilterDlCallback, &args);
+}
+
+int (*orig_faccessat)(int, const char *, int, int) = nullptr;
+int trace_faccessat(int dirfd, const char *path, int mode, int flags) {
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    return orig_faccessat != nullptr ? orig_faccessat(dirfd, real, mode, flags) : -1;
+}
+
+int (*orig_mkdir)(const char *, mode_t) = nullptr;
+int trace_mkdir(const char *path, mode_t mode) {
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    return orig_mkdir != nullptr ? orig_mkdir(real, mode) : -1;
+}
+
+int (*orig_rename)(const char *, const char *) = nullptr;
+int trace_rename(const char *old_path, const char *new_path) {
+    std::string old_translated;
+    std::string new_translated;
+    const char *old_real = TranslatePath(old_path, old_translated);
+    const char *new_real = TranslatePath(new_path, new_translated);
+    return orig_rename != nullptr ? orig_rename(old_real, new_real) : -1;
+}
+
+int (*orig_unlink)(const char *) = nullptr;
+int trace_unlink(const char *path) {
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    return orig_unlink != nullptr ? orig_unlink(real) : -1;
+}
+
+int (*orig_rmdir)(const char *) = nullptr;
+int trace_rmdir(const char *path) {
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    return orig_rmdir != nullptr ? orig_rmdir(real) : -1;
+}
+
+int (*orig_chmod)(const char *, mode_t) = nullptr;
+int trace_chmod(const char *path, mode_t mode) {
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    return orig_chmod != nullptr ? orig_chmod(real, mode) : -1;
+}
+
+int (*orig_truncate)(const char *, off_t) = nullptr;
+int trace_truncate(const char *path, off_t length) {
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    return orig_truncate != nullptr ? orig_truncate(real, length) : -1;
+}
+
+char *(*orig_realpath)(const char *, char *) = nullptr;
+char *trace_realpath(const char *path, char *resolved_path) {
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    char *result = orig_realpath != nullptr ? orig_realpath(real, resolved_path) : nullptr;
+    if (result != nullptr && g_env_shim.load()) {
+        std::string mapped;
+        if (MapContainerPath(result, mapped)) {
+            if (resolved_path != nullptr) {
+                if (mapped.size() < PATH_MAX) {
+                    memcpy(resolved_path, mapped.c_str(), mapped.size() + 1);
+                    return resolved_path;
+                }
+            } else {
+                char *copy = static_cast<char *>(malloc(mapped.size() + 1));
+                if (copy != nullptr) {
+                    memcpy(copy, mapped.c_str(), mapped.size() + 1);
+                    return copy;
+                }
+            }
+        }
+    }
+    return result;
+}
+
+int (*orig_statfs)(const char *, struct statfs *) = nullptr;
+int trace_statfs(const char *path, struct statfs *buf) {
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    return orig_statfs != nullptr ? orig_statfs(real, buf) : -1;
+}
+
+int (*orig_statvfs)(const char *, struct statvfs *) = nullptr;
+int trace_statvfs(const char *path, struct statvfs *buf) {
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    return orig_statvfs != nullptr ? orig_statvfs(real, buf) : -1;
+}
+
+int (*orig_utimensat)(int, const char *, const struct timespec *, int) = nullptr;
+int trace_utimensat(int dirfd, const char *path, const struct timespec times[2], int flags) {
+    std::string translated;
+    const char *real = TranslatePath(path, translated);
+    return orig_utimensat != nullptr ? orig_utimensat(dirfd, real, times, flags) : -1;
 }
 
 void TraceHook(const char *name, void *replacement, void **original) {
@@ -381,12 +714,40 @@ void TraceHook(const char *name, void *replacement, void **original) {
         TraceLine("trace hook missing %s\n", name);
         return;
     }
+    for (void *hooked : g_hooked_targets) {
+        if (hooked == target) {
+            TraceLine("trace hook %s skipped alias\n", name);
+            return;
+        }
+    }
     int result = DobbyHook(target, replacement, original);
     TraceLine("trace hook %s=%d\n", name, result);
     if (result == 0) {
+        g_hooked_targets.push_back(target);
         if (strcmp(name, "readlink") == 0) g_readlink_hooked = true;
+        if (strcmp(name, "readlinkat") == 0) g_readlinkat_hooked = true;
         if (strcmp(name, "openat") == 0) g_openat_hooked = true;
         if (strcmp(name, "open") == 0) g_open_hooked = true;
+        if (strcmp(name, "open64") == 0) g_open64_hooked = true;
+        if (strcmp(name, "openat64") == 0) g_openat64_hooked = true;
+        if (strcmp(name, "fopen") == 0) g_fopen_hooked = true;
+        if (strcmp(name, "fopen64") == 0) g_fopen64_hooked = true;
+        if (strcmp(name, "stat") == 0) g_stat_hooked = true;
+        if (strcmp(name, "lstat") == 0) g_lstat_hooked = true;
+        if (strcmp(name, "access") == 0) g_access_hooked = true;
+        if (strcmp(name, "opendir") == 0) g_opendir_hooked = true;
+        if (strcmp(name, "faccessat") == 0) g_faccessat_hooked = true;
+        if (strcmp(name, "mkdir") == 0) g_mkdir_hooked = true;
+        if (strcmp(name, "rename") == 0) g_rename_hooked = true;
+        if (strcmp(name, "unlink") == 0) g_unlink_hooked = true;
+        if (strcmp(name, "rmdir") == 0) g_rmdir_hooked = true;
+        if (strcmp(name, "chmod") == 0) g_chmod_hooked = true;
+        if (strcmp(name, "truncate") == 0) g_truncate_hooked = true;
+        if (strcmp(name, "realpath") == 0) g_realpath_hooked = true;
+        if (strcmp(name, "statfs") == 0) g_statfs_hooked = true;
+        if (strcmp(name, "statvfs") == 0) g_statvfs_hooked = true;
+        if (strcmp(name, "utimensat") == 0) g_utimensat_hooked = true;
+        if (strcmp(name, "dl_iterate_phdr") == 0) g_dl_iterate_hooked = true;
     }
 }
 
@@ -709,20 +1070,30 @@ Java_io_vt_xposed_VtNative_installNativeTrace(JNIEnv *env, jclass, jstring path)
     TraceLine("\n=== VT_NATIVE_TRACE pid=%d ===\n", getpid());
     TraceHook("getuid", reinterpret_cast<void *>(trace_getuid),
               reinterpret_cast<void **>(&orig_getuid));
-    TraceHook("fopen", reinterpret_cast<void *>(trace_fopen),
-              reinterpret_cast<void **>(&orig_fopen));
-    TraceHook("stat", reinterpret_cast<void *>(trace_stat),
-              reinterpret_cast<void **>(&orig_stat));
-    TraceHook("lstat", reinterpret_cast<void *>(trace_lstat),
-              reinterpret_cast<void **>(&orig_lstat));
-    TraceHook("access", reinterpret_cast<void *>(trace_access),
-              reinterpret_cast<void **>(&orig_access));
+    if (!g_fopen_hooked) {
+        TraceHook("fopen", reinterpret_cast<void *>(trace_fopen),
+                  reinterpret_cast<void **>(&orig_fopen));
+    }
+    if (!g_stat_hooked) {
+        TraceHook("stat", reinterpret_cast<void *>(trace_stat),
+                  reinterpret_cast<void **>(&orig_stat));
+    }
+    if (!g_lstat_hooked) {
+        TraceHook("lstat", reinterpret_cast<void *>(trace_lstat),
+                  reinterpret_cast<void **>(&orig_lstat));
+    }
+    if (!g_access_hooked) {
+        TraceHook("access", reinterpret_cast<void *>(trace_access),
+                  reinterpret_cast<void **>(&orig_access));
+    }
     if (!g_readlink_hooked) {
         TraceHook("readlink", reinterpret_cast<void *>(trace_readlink),
                   reinterpret_cast<void **>(&orig_readlink));
     }
-    TraceHook("opendir", reinterpret_cast<void *>(trace_opendir),
-              reinterpret_cast<void **>(&orig_opendir));
+    if (!g_opendir_hooked) {
+        TraceHook("opendir", reinterpret_cast<void *>(trace_opendir),
+                  reinterpret_cast<void **>(&orig_opendir));
+    }
     TraceHook("system", reinterpret_cast<void *>(trace_system),
               reinterpret_cast<void **>(&orig_system));
     TraceHook("popen", reinterpret_cast<void *>(trace_popen),
@@ -740,7 +1111,10 @@ Java_io_vt_xposed_VtNative_installNativeTrace(JNIEnv *env, jclass, jstring path)
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_io_vt_xposed_VtNative_installEnvShim(
-        JNIEnv *env, jclass, jstring hostPackage, jstring guestPackage, jstring realApk) {
+        JNIEnv *env, jclass, jstring hostPackage, jstring guestPackage, jstring realApk,
+        jstring dataDir, jstring deviceDataDir, jstring externalDir) {
+    // 早装之后 Guest 已在运行，重复调用不能再改写全局路径（其它线程正在读取）。
+    if (g_env_shim.load()) return JNI_TRUE;
     auto toStd = [env](jstring value) -> std::string {
         if (value == nullptr) return {};
         const char *raw = env->GetStringUTFChars(value, nullptr);
@@ -752,10 +1126,30 @@ Java_io_vt_xposed_VtNative_installEnvShim(
     g_env_host_pkg = toStd(hostPackage);
     g_env_guest_pkg = toStd(guestPackage);
     g_env_real_apk = toStd(realApk);
+    g_env_actual_data = toStd(dataDir);
+    g_env_actual_device = toStd(deviceDataDir);
+    g_env_actual_external = toStd(externalDir);
+    if (g_env_actual_data.empty() && !g_env_host_pkg.empty() && !g_env_guest_pkg.empty()) {
+        g_env_actual_data = "/data/user/0/" + g_env_host_pkg +
+                "/files/guests/" + g_env_guest_pkg + "/data";
+    }
+    if (g_env_actual_device.empty() && !g_env_actual_data.empty()) {
+        g_env_actual_device = g_env_actual_data + "_de";
+    }
+    if (g_env_actual_external.empty() && !g_env_actual_data.empty()) {
+        g_env_actual_external = g_env_actual_data + "/external";
+    }
+    g_env_visible_data = "/data/user/0/" + g_env_guest_pkg;
+    g_env_visible_device = "/data/user_de/0/" + g_env_guest_pkg;
+    g_env_visible_external = "/storage/emulated/0/Android/data/" + g_env_guest_pkg;
     g_env_shim.store(!g_env_host_pkg.empty() && !g_env_guest_pkg.empty());
     if (!g_readlink_hooked) {
         TraceHook("readlink", reinterpret_cast<void *>(trace_readlink),
                   reinterpret_cast<void **>(&orig_readlink));
+    }
+    if (!g_readlinkat_hooked) {
+        TraceHook("readlinkat", reinterpret_cast<void *>(trace_readlinkat),
+                  reinterpret_cast<void **>(&orig_readlinkat));
     }
     if (!g_openat_hooked) {
         TraceHook("openat", reinterpret_cast<void *>(trace_openat),
@@ -765,10 +1159,170 @@ Java_io_vt_xposed_VtNative_installEnvShim(
         TraceHook("open", reinterpret_cast<void *>(trace_open),
                   reinterpret_cast<void **>(&orig_open));
     }
-    TraceLine("env shim active=%d host=%s guest=%s apk=%s\n",
+    if (!g_open64_hooked) {
+        TraceHook("open64", reinterpret_cast<void *>(trace_open64),
+                  reinterpret_cast<void **>(&orig_open64));
+    }
+    if (!g_openat64_hooked) {
+        TraceHook("openat64", reinterpret_cast<void *>(trace_openat64),
+                  reinterpret_cast<void **>(&orig_openat64));
+    }
+    if (!g_fopen_hooked) {
+        TraceHook("fopen", reinterpret_cast<void *>(trace_fopen),
+                  reinterpret_cast<void **>(&orig_fopen));
+    }
+    if (!g_fopen64_hooked) {
+        TraceHook("fopen64", reinterpret_cast<void *>(trace_fopen64),
+                  reinterpret_cast<void **>(&orig_fopen64));
+    }
+    if (!g_stat_hooked) {
+        TraceHook("stat", reinterpret_cast<void *>(trace_stat),
+                  reinterpret_cast<void **>(&orig_stat));
+    }
+    if (!g_lstat_hooked) {
+        TraceHook("lstat", reinterpret_cast<void *>(trace_lstat),
+                  reinterpret_cast<void **>(&orig_lstat));
+    }
+    if (!g_access_hooked) {
+        TraceHook("access", reinterpret_cast<void *>(trace_access),
+                  reinterpret_cast<void **>(&orig_access));
+    }
+    if (!g_faccessat_hooked) {
+        TraceHook("faccessat", reinterpret_cast<void *>(trace_faccessat),
+                  reinterpret_cast<void **>(&orig_faccessat));
+    }
+    if (!g_opendir_hooked) {
+        TraceHook("opendir", reinterpret_cast<void *>(trace_opendir),
+                  reinterpret_cast<void **>(&orig_opendir));
+    }
+    if (!g_mkdir_hooked) {
+        TraceHook("mkdir", reinterpret_cast<void *>(trace_mkdir),
+                  reinterpret_cast<void **>(&orig_mkdir));
+    }
+    if (!g_rename_hooked) {
+        TraceHook("rename", reinterpret_cast<void *>(trace_rename),
+                  reinterpret_cast<void **>(&orig_rename));
+    }
+    if (!g_unlink_hooked) {
+        TraceHook("unlink", reinterpret_cast<void *>(trace_unlink),
+                  reinterpret_cast<void **>(&orig_unlink));
+    }
+    if (!g_rmdir_hooked) {
+        TraceHook("rmdir", reinterpret_cast<void *>(trace_rmdir),
+                  reinterpret_cast<void **>(&orig_rmdir));
+    }
+    if (!g_chmod_hooked) {
+        TraceHook("chmod", reinterpret_cast<void *>(trace_chmod),
+                  reinterpret_cast<void **>(&orig_chmod));
+    }
+    if (!g_truncate_hooked) {
+        TraceHook("truncate", reinterpret_cast<void *>(trace_truncate),
+                  reinterpret_cast<void **>(&orig_truncate));
+    }
+    if (!g_realpath_hooked) {
+        TraceHook("realpath", reinterpret_cast<void *>(trace_realpath),
+                  reinterpret_cast<void **>(&orig_realpath));
+    }
+    if (!g_statfs_hooked) {
+        TraceHook("statfs", reinterpret_cast<void *>(trace_statfs),
+                  reinterpret_cast<void **>(&orig_statfs));
+    }
+    if (!g_statvfs_hooked) {
+        TraceHook("statvfs", reinterpret_cast<void *>(trace_statvfs),
+                  reinterpret_cast<void **>(&orig_statvfs));
+    }
+    if (!g_utimensat_hooked) {
+        TraceHook("utimensat", reinterpret_cast<void *>(trace_utimensat),
+                  reinterpret_cast<void **>(&orig_utimensat));
+    }
+    if (!g_dl_iterate_hooked) {
+        TraceHook("dl_iterate_phdr", reinterpret_cast<void *>(trace_dl_iterate_phdr),
+                  reinterpret_cast<void **>(&orig_dl_iterate_phdr));
+    }
+    TraceLine("env shim active=%d host=%s guest=%s apk=%s data=%s device=%s external=%s\n",
               g_env_shim.load() ? 1 : 0, g_env_host_pkg.c_str(),
-              g_env_guest_pkg.c_str(), g_env_real_apk.c_str());
+              g_env_guest_pkg.c_str(), g_env_real_apk.c_str(),
+              g_env_actual_data.c_str(), g_env_actual_device.c_str(),
+              g_env_actual_external.c_str());
     return g_env_shim.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_vt_xposed_VtNative_installDeviceProfile(
+        JNIEnv *env, jclass, jstring model, jstring brand, jstring device,
+        jstring manufacturer, jstring fingerprint, jstring display, jstring serial) {
+    auto toStd = [env](jstring value) -> std::string {
+        if (value == nullptr) return {};
+        const char *raw = env->GetStringUTFChars(value, nullptr);
+        if (raw == nullptr) return {};
+        std::string result(raw);
+        env->ReleaseStringUTFChars(value, raw);
+        return result;
+    };
+    std::string m = toStd(model);
+    std::string b = toStd(brand);
+    std::string d = toStd(device);
+    std::string mf = toStd(manufacturer);
+    std::string fp = toStd(fingerprint);
+    std::string disp = toStd(display);
+    std::string sn = toStd(serial);
+    if (m.empty() || d.empty() || sn.empty()) return JNI_FALSE;
+
+    g_device_props.clear();
+    g_device_props["ro.product.model"] = m;
+    g_device_props["ro.product.brand"] = b;
+    g_device_props["ro.product.device"] = d;
+    g_device_props["ro.product.name"] = d;
+    g_device_props["ro.product.manufacturer"] = mf;
+    g_device_props["ro.product.product.model"] = m;
+    g_device_props["ro.product.product.brand"] = b;
+    g_device_props["ro.product.product.device"] = d;
+    g_device_props["ro.product.product.name"] = d;
+    g_device_props["ro.product.system.model"] = m;
+    g_device_props["ro.product.system.brand"] = b;
+    g_device_props["ro.product.system.device"] = d;
+    g_device_props["ro.product.vendor.model"] = m;
+    g_device_props["ro.product.vendor.brand"] = b;
+    g_device_props["ro.product.vendor.device"] = d;
+    g_device_props["ro.build.fingerprint"] = fp;
+    g_device_props["ro.build.display.id"] = disp;
+    g_device_props["ro.build.product"] = d;
+    g_device_props["ro.serialno"] = sn;
+    g_device_props["ro.boot.serialno"] = sn;
+
+    if (!g_prop_hooked) {
+        TraceHook("__system_property_get",
+                  reinterpret_cast<void *>(trace_system_property_get),
+                  reinterpret_cast<void **>(&orig_system_property_get));
+        g_prop_hooked = true;
+    }
+
+    jclass build = env->FindClass("android/os/Build");
+    if (build != nullptr) {
+        auto setStr = [env, build](const char *name, const std::string &value) {
+            jfieldID field = env->GetStaticFieldID(build, name, "Ljava/lang/String;");
+            if (field == nullptr) {
+                env->ExceptionClear();
+                return;
+            }
+            jstring text = env->NewStringUTF(value.c_str());
+            env->SetStaticObjectField(build, field, text);
+            env->DeleteLocalRef(text);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        };
+        setStr("MODEL", m);
+        setStr("BRAND", b);
+        setStr("DEVICE", d);
+        setStr("MANUFACTURER", mf);
+        setStr("FINGERPRINT", fp);
+        setStr("DISPLAY", disp);
+        setStr("SERIAL", sn);
+        setStr("PRODUCT", d);
+        setStr("ID", disp);
+    }
+    LOGI("Device profile applied: %s/%s fingerprint=%s serial=%s",
+         m.c_str(), b.c_str(), fp.c_str(), sn.c_str());
+    return JNI_TRUE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

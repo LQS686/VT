@@ -13,6 +13,7 @@ import android.content.pm.PackageManager
 import android.os.Process
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
+import de.robv.android.xposed.XposedHelpers
 import io.vt.container.data.GuestStore
 import io.vt.container.data.syntheticInstalledSourceDir
 import io.vt.xposed.Hooker
@@ -105,19 +106,38 @@ object GuestRuntime {
             ?: record.sourcePackage
         // Install the native path shim before Guest classes/native libraries load, so
         // early SecSDK environment scans see real app paths instead of the container.
+        var ioShimActive = false
         if (record.sourcePackage == "com.phoenix.read") {
             runCatching {
                 io.vt.xposed.VtNative.ensureLoaded()
                 val realApk = record.installedSourceDir?.takeIf { it.isNotBlank() }
                     ?: record.baseApk().orEmpty()
-                val shim = io.vt.xposed.VtNative.installEnvShim(
-                    host.packageName, record.sourcePackage, realApk
+                ioShimActive = io.vt.xposed.VtNative.installEnvShim(
+                    host.packageName, record.sourcePackage, realApk,
+                    record.dataDir,
+                    record.deviceProtectedDataDir.takeIf { it.isNotBlank() }
+                        ?: (record.dataDir + "_de"),
+                    File(record.dataDir, "external").absolutePath
                 )
-                XposedLog.log("early env shim installed=$shim apk=$realApk")
+                XposedLog.log("early env shim installed=$ioShimActive apk=$realApk")
             }.onFailure { XposedLog.log("early env shim failed: $it") }
         }
         return try {
-            GuestSession(host, record, slot, guestProcess).also {
+            val guestSession = GuestSession(host, record, slot, guestProcess)
+            if (ioShimActive && record.sourcePackage == "com.phoenix.read") {
+                runCatching {
+                    val identity = guestDeviceIdentity(guestSession)
+                    val applied = io.vt.xposed.VtNative.installDeviceProfile(
+                        identity.model, identity.brand, identity.device, identity.manufacturer,
+                        identity.fingerprint, identity.display, identity.serial
+                    )
+                    XposedLog.log(
+                        "device profile applied=$applied model=${identity.model} " +
+                            "serial=${identity.serial} fp=${identity.fingerprint}"
+                    )
+                }.onFailure { XposedLog.log("device profile failed: $it") }
+            }
+            guestSession.also {
                 it.initialize()
                 session = it
                 // 进程把 cmdline 改成 Guest 包名后，管理进程无法再按 :g0/:g1 识别它。
@@ -129,6 +149,8 @@ object GuestRuntime {
                 hookMetasecStackDetection(it)
                 hookMetasecBundleVersion(it)
                 installBytedanceDiagnostics(it)
+                hookDragonNetworkDiagnostics(it)
+                hookDeviceIdentity(it)
             }
         } catch (t: Throwable) {
             XposedLog.log("GuestSession 初始化失败")
@@ -175,6 +197,38 @@ object GuestRuntime {
             val n = runCatching { XposedBridge.hookAllMethods(r2, "a", hook).size }
                 .getOrDefault(0)
             XposedLog.log("metasec URL-event sampling shim installed=$n")
+
+            // 只读转储：看 SecSDK 交给签名器的 Map 里有哪些环境字段。
+            val seenMaps = java.util.Collections.synchronizedSet(HashSet<String>())
+            val dumpHook = object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                    val event = param.args.getOrNull(1) as? Int ?: return
+                    if (event == 2) return
+                    if (seenMaps.size >= 40) return
+                    val map = param.args.getOrNull(2) as? Map<*, *> ?: return
+                    val summary = StringBuilder()
+                    var count = 0
+                    for ((k, v) in map.entries) {
+                        if (count >= 80 || summary.length >= 2400) break
+                        count++
+                        val text = when (v) {
+                            is String -> if (v.length > 120) v.take(120) + "…" else v
+                            is ByteArray -> "bytes:${v.size}"
+                            is Map<*, *> -> "map:${v.size}"
+                            is Collection<*> -> "list:${v.size}"
+                            else -> v?.toString()?.take(120) ?: "null"
+                        }
+                        summary.append(k).append('=').append(text).append(' ')
+                    }
+                    val key = "$event:${summary.hashCode()}"
+                    if (seenMaps.add(key)) {
+                        XposedLog.log("VT-MSB event=$event fields=$count map=$summary")
+                    }
+                }
+            }
+            val d = runCatching { XposedBridge.hookAllMethods(r2, "a", dumpHook).size }
+                .getOrDefault(0)
+            XposedLog.log("metasec map dump installed=$d")
         }
         val managerUtils = runCatching {
             Class.forName("com.bytedance.mobsec.metasec.ml.MSManagerUtils", false, current.classLoader)
@@ -220,6 +274,261 @@ object GuestRuntime {
                 .getOrDefault(0)
             XposedLog.log("metasec detection switch(14) disabled=$n")
         }
+    }
+
+    /**
+     * 单 hook 观测 bookmall 的 110，用于区分“容器固有”与“模块 hook 引入”。
+     * 只读，不修改响应。
+     */
+    private fun hookDragonNetworkDiagnostics(current: GuestSession) {
+        val netReq = runCatching {
+            Class.forName("com.dragon.read.util.NetReqUtil", false, current.classLoader)
+        }.getOrNull() ?: return
+        val hook = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                val url = param.args.getOrNull(0) as? String ?: return
+                val raw = param.args.getOrNull(2) as? Int ?: -1
+                val data = param.args.getOrNull(3)
+                val code = runCatching {
+                    XposedHelpers.callStaticMethod(
+                        netReq, "analyseCode", param.args.getOrNull(1), raw, data
+                    ) as Int
+                }.getOrDefault(-9999)
+                if (code == 110) {
+                    XposedLog.log("VT-DIAG code=110 raw=$raw url=$url")
+                }
+            }
+        }
+        val n = runCatching {
+            XposedBridge.hookAllMethods(netReq, "doAfterDeserialization", hook).size
+        }.getOrDefault(0)
+        XposedLog.log("VT-DIAG 110 observer installed=$n")
+    }
+
+    private data class DeviceProfile(
+        val model: String,
+        val brand: String,
+        val device: String,
+        val manufacturer: String
+    )
+
+    private data class GuestDeviceIdentity(
+        val androidId: String,
+        val oaid: String,
+        val vaid: String,
+        val aaid: String,
+        val serial: String,
+        val mac: String,
+        val imei: String,
+        val model: String,
+        val brand: String,
+        val device: String,
+        val manufacturer: String,
+        val fingerprint: String,
+        val display: String
+    )
+
+    private val deviceProfiles = listOf(
+        DeviceProfile("Pixel 7", "google", "panther", "Google"),
+        DeviceProfile("Pixel 8", "google", "shiba", "Google"),
+        DeviceProfile("23127PN0CC", "Xiaomi", "houji", "Xiaomi")
+    )
+
+    private val deviceIdentities =
+        java.util.concurrent.ConcurrentHashMap<String, GuestDeviceIdentity>()
+
+    private fun guestDeviceIdentity(current: GuestSession): GuestDeviceIdentity =
+        deviceIdentities.computeIfAbsent(current.record.id) {
+            val hostId = runCatching {
+                android.provider.Settings.Secure.getString(
+                    hostApplication?.contentResolver, "android_id"
+                )
+            }.getOrNull().orEmpty()
+            val saltFile = java.io.File(current.record.dataDir, ".vt_identity_salt")
+            runCatching { saltFile.parentFile?.mkdirs() }
+            val salt = saltFile.takeIf { it.isFile }?.let { file ->
+                runCatching { file.readText().trim() }.getOrNull()
+            }.orEmpty().ifBlank {
+                java.util.UUID.randomUUID().toString().also { value ->
+                    runCatching { saltFile.writeText(value) }
+                }
+            }
+            val seedBytes = (
+                "vt-device|$hostId|${current.record.sourcePackage}|${current.record.importedAt}|$salt"
+                ).toByteArray()
+            val digest = java.security.MessageDigest.getInstance("SHA-512").let { md ->
+                md.digest(seedBytes) + md.digest(seedBytes + "2".toByteArray())
+            }
+            fun hex(offset: Int, size: Int): String =
+                digest.copyOfRange(offset, offset + size)
+                    .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            fun uuid(offset: Int): String {
+                val bytes = digest.copyOfRange(offset, offset + 16)
+                bytes[6] = ((bytes[6].toInt() and 0x0f) or 0x40).toByte()
+                bytes[8] = ((bytes[8].toInt() and 0x3f) or 0x80).toByte()
+                val text = bytes.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+                return text.substring(0, 8) + "-" + text.substring(8, 12) + "-" +
+                    text.substring(12, 16) + "-" + text.substring(16, 20) + "-" +
+                    text.substring(20)
+            }
+            val imei = buildString {
+                append("86")
+                for (i in 0 until 13) append((digest[70 + i].toInt() and 0x7f) % 10)
+            }
+            val emulator = android.os.Build.MODEL == "SM-S9110"
+            val profile = if (emulator) {
+                deviceProfiles[(digest[80].toInt() and 0x7f) % deviceProfiles.size]
+            } else {
+                DeviceProfile(
+                    android.os.Build.MODEL, android.os.Build.BRAND,
+                    android.os.Build.DEVICE, android.os.Build.MANUFACTURER
+                )
+            }
+            val release = android.os.Build.VERSION.RELEASE
+            val buildId = if (release.startsWith("16")) {
+                "BP2A.250605.031.A2"
+            } else {
+                "AP4A.250105.002"
+            }
+            val fingerprint = if (emulator) {
+                "${profile.brand}/${profile.device}/${profile.device}:" +
+                    "$release/$buildId/12345678:user/release-keys"
+            } else {
+                android.os.Build.FINGERPRINT
+            }
+            val display = if (emulator) buildId else android.os.Build.DISPLAY
+            GuestDeviceIdentity(
+                androidId = hex(0, 8),
+                oaid = uuid(8),
+                vaid = uuid(24),
+                aaid = uuid(40),
+                serial = "VT" + hex(56, 5).uppercase(java.util.Locale.US),
+                mac = "02:" + (0 until 5).joinToString(":") { hex(61 + it, 1) },
+                imei = imei,
+                model = profile.model,
+                brand = profile.brand,
+                device = profile.device,
+                manufacturer = profile.manufacturer,
+                fingerprint = fingerprint,
+                display = display
+            ).also { id ->
+                XposedLog.log(
+                    "VT-ID model=${id.model} androidId=${id.androidId} oaid=${id.oaid} " +
+                        "serial=${id.serial} mac=${id.mac} salt=${salt.take(8)}"
+                )
+            }
+        }
+
+    private fun hookDeviceIdentity(current: GuestSession) {
+        if (current.record.sourcePackage != "com.phoenix.read") return
+        val identity = guestDeviceIdentity(current)
+        val secure = runCatching { Class.forName("android.provider.Settings\$Secure") }.getOrNull()
+        if (secure != null) {
+            val hook = object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam<*>) {
+                    if (param.args.getOrNull(1) == "android_id") param.result = identity.androidId
+                }
+            }
+            runCatching { XposedBridge.hookAllMethods(secure, "getString", hook) }
+            runCatching { XposedBridge.hookAllMethods(secure, "getStringForUser", hook) }
+        }
+        runCatching {
+            XposedBridge.hookAllMethods(
+                Class.forName("android.os.Build"), "getSerial",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                        param.result = identity.serial
+                    }
+                }
+            )
+        }
+        val telephony = runCatching {
+            Class.forName("android.telephony.TelephonyManager")
+        }.getOrNull()
+        if (telephony != null) {
+            val imeiHook = object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                    param.result = identity.imei
+                }
+            }
+            for (name in listOf("getImei", "getDeviceId", "getMeid")) {
+                runCatching { XposedBridge.hookAllMethods(telephony, name, imeiHook) }
+            }
+            val emptyHook = object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                    param.result = ""
+                }
+            }
+            for (name in listOf("getSubscriberId", "getSimSerialNumber")) {
+                runCatching { XposedBridge.hookAllMethods(telephony, name, emptyHook) }
+            }
+        }
+        runCatching {
+            XposedBridge.hookAllMethods(
+                Class.forName("android.net.wifi.WifiInfo"), "getMacAddress",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                        param.result = identity.mac
+                    }
+                }
+            )
+        }
+        runCatching {
+            XposedBridge.hookAllMethods(
+                Class.forName("java.net.NetworkInterface"), "getHardwareAddress",
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                        val networkInterface =
+                            param.thisObject as? java.net.NetworkInterface ?: return
+                        if (!networkInterface.name.startsWith("wlan")) return
+                        param.result = identity.mac.split(":")
+                            .map { it.toInt(16).toByte() }.toByteArray()
+                    }
+                }
+            )
+        }
+        var oaidHooks = 0
+        for (className in listOf(
+            "com.bytedance.bdinstall.oaid.Oaid",
+            "com.android.id.impl.IdProviderImpl",
+            "com.uodis.opendevice.aidl.OpenDeviceIdentifierService\$Stub\$Proxy"
+        )) {
+            val cls = runCatching {
+                Class.forName(className, false, current.classLoader)
+            }.getOrNull()
+            if (cls == null) {
+                XposedLog.log("VT-ID oaid class missing: $className")
+                continue
+            }
+            val hook = object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                    val name = param.method.name.lowercase(java.util.Locale.US)
+                    param.result = when {
+                        name.contains("vaid") -> identity.vaid
+                        name.contains("aaid") -> identity.aaid
+                        else -> identity.oaid
+                    }
+                }
+            }
+            val methods = ArrayList<java.lang.reflect.Method>()
+            var type: Class<*>? = cls
+            while (type != null && type != Any::class.java) {
+                type.declaredMethods.filterTo(methods) {
+                    it.returnType == String::class.java && it.name
+                        .lowercase(java.util.Locale.US)
+                        .let { n -> n.contains("oaid") || n.contains("vaid") || n.contains("aaid") }
+                }
+                type = type.superclass
+            }
+            for (method in methods) {
+                oaidHooks += runCatching {
+                    XposedBridge.hookMethod(method, hook)
+                    1
+                }.getOrDefault(0)
+            }
+            XposedLog.log("VT-ID oaid class=$className methods=${methods.size} hooks=$oaidHooks")
+        }
+        XposedLog.log("VT-ID hooks installed: oaid=$oaidHooks")
     }
 
     /**
@@ -1207,6 +1516,7 @@ object GuestRuntime {
                     return
                 }
                 val name = param.method.name
+                // 外部存储仍使用容器目录；readlink 输出会映射为真机形态。
                 val root = File(current.record.dataDir, "external")
                 val one = when {
                     name == "getExternalCacheDir" -> File(root, "cache")

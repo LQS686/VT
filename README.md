@@ -64,6 +64,15 @@ TaiChi 类工具通常需要 root，或者要在安装前重打包 APK。VT 采�
   - **真机身份一致性（best-effort）**：使用真实安装 APK/原生库路径、codePath/resourcePath、安装/更新时间；
     进程 cmdline/comm 与 `getRunningAppProcesses` 返回 Guest 身份；从 Guest 的 PM/UID 包列表中隐藏容器包；
     宿主开启 cleartext 以兼容字节系 CDN。仍无法隐藏的数据目录/内核 UID/maps/Xposed 痕迹见兼容性文档。
+  - **安装路径自愈（2026-10-28）**：真机同版本重装/恢复会更换 `/data/app/~~<hash>==` 路径；
+    启动前自动刷新记录中的 `sourceDir`/split/nativeLibDir/安装时间，避免 PM 视图与 App 自检
+    指向已不存在的 APK（详见兼容性 3.6.9）。
+  - **原生路径映射加固（2026-10-28，仅红果 Guest）**：`readlink(/proc/self/fd/*)` 的容器数据/设备/外部分区
+    目标反向映射为 `/data/user/0/<pkg>` 等真机形态；文件 API 双向翻译；
+    `/proc/self/smaps`、`smaps_rollup` 过滤与 `open64/fopen64/readlinkat` 入口补齐。
+  - **虚拟设备身份（2026-10-28，红果，已冻结基线）**：Guest 独立 SSAID/serial/MAC/IMEI + `Build` 字段 +
+    `__system_property_get` 系统属性虚拟化；MuMu 用 Pixel 7 档案，真机用真机 Build + 虚拟标识，
+    标识按 salt 轮换；MuMu 9 次冷启动、真机冷启动 + 书城/详情页均 0×110。
   - **PackageManager 视图自洽（2026-10-26）**：示例应用内置 `PmAudit`（**27 项**交叉比对断言），
     对照真机语义逐项校验。修复前基线 `passed=10 failed=7`，逐项定位并修复了 7 处确定缺陷：
     宿主包隐藏此前因异常被 Hooker 回滚而**从未生效**；`getNameForUid` 未接管导致 UID 反查暴露宿主包名；
@@ -202,14 +211,27 @@ scripts/             adb/OCR UI 自动化与冒烟场景
   后 Guest 在启动约 1 秒内原生崩溃（ExitInfo `APP CRASH(NATIVE)` status=6），说明
   shim 是启动必需，110 仍有另一层信号（宿主 UID / host APK 签名 / dataDir / 服务端
   device risk）。免 root 容器无法完全消除；详见兼容性 3.6.6。
+  **2026-10-28 复测**：全新 MuMu 实例 + 单次安装 + 最新示例模块下，红果 feed/完整短剧播放正常，
+  可见“当前版本不安全”提示已被模块抑制（`VT-TOAST/VT-TEXT suppressed`）；但 `bookmall/tab`
+  冷启动仍 3×110。root 把容器数据 bind-mount 到真实 `/data/user/0/com.phoenix.read` 后仍 3×110；
+  强制 `ApplicationInfo.dataDir` 返回真机路径会导致 `libhoudini/libmmkv` native 崩溃。
+  进一步请求观测（3.6.10）：服务端拒绝的是**带签名的 bookmall 请求本身**；阻断 `device_register`、
+  阻断畸形首请求或把畸形 URL 改写到 fqnovel 镜像后，110 仍为 3 次——检测数据随签名上报，
+  切断发送路径只能丢掉内容，不能让服务端放行。
+  **2026-10-28 突破（3.6.11）**：改为让 Guest 成为**另一台虚拟设备**——虚拟化 SSAID/serial/MAC/IMEI
+  + `Build` 字段 + `__system_property_get`，清数据让 BDInstall 重新注册后，
+  MuMu 9 次冷启动（含全新清数据）`bookmall/tab` **0×110**，feed/短剧播放正常；同机基线为 3–4×110。
+  真机 Xiaomi 23116PN5BC（Android 16 / arm64，红果 7.4.2.32，无 root）采用**真机 Build + 虚拟标识**：
+  4 次冷启动 + 清数据重新注册 + 详情页 0×110、0 提示；2026-10-28 重建冻结基线后再次冷启动 + 书城页复测 0×110。
+  这验证了 VMOS 的本质是“独立虚拟设备身份”，不是容器藏得更好；仍待其他应用与 OAID 场景验证。
   MuMu 对番茄 7.4.1.32/抖音 36.4.0 的新 native 不兼容（原生崩溃），
   这两款必须在真实 arm64 设备验证（见兼容性 3.6.7）。
 
 - **多进程 Guest**：Activity 可路由到第二个进程；跨进程 **Service** 已可通过宿主 StubService 启动/绑定
   （抖音 Push/WsChannel 已实际使用），但跨进程 Provider/Receiver 与 >2 进程槽仍未完成。
 - **目标应用**：抖音 40.7.0 的真机主流程已验证，短信登录验证码页待真实手机号复测，反作弊/长稳仍需继续；
-  红果短剧可浏览推荐流并播放短剧，但服务端会对容器环境的 `bookmall/tab` 返回
-  `ILLEGAL_ACCESS` 并触发盗版 Toast（干净数据首请求即可复现，见上文与兼容性 3.6.5）；
+  红果短剧在虚拟设备身份基线（3.6.11）下可浏览推荐流、书城并播放短剧，`bookmall/tab` 110 归零；
+  输入法键盘不弹的问题仍未修复（见兼容性 3.6.11 注意）；
   番茄小说首会话可浏览书城/书籍详情并阅读正文，但正文接口同样受服务端风控影响。
   MuMu 实测（2026-10-26）：番茄 7.1.9.32 书城/详情/第 1 章正文可读，连续 3 轮
   PID stop/relaunch 110=0，第 4 次启动出现 1 次 `bookmall/tab` 110（Toast 一闪）；

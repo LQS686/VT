@@ -680,6 +680,135 @@ if (i19 == 2) {
   官方同机（同样未登录）“听书”页正常，排除登录态；剩余是逐接口服务端风控/环境校验，
   需真 arm64 设备复测。
 
+#### 3.6.9 安装路径自愈与 IO 路径映射加固（2026-10-28，MuMu Android 15）
+
+**（1）同版本重装导致 APK 路径失效（已修复）**
+
+真机 `adb install -r`、商店原地修复或恢复备份都会更换 `/data/app/~~<hash>==` 路径。
+旧实现只在 `versionCode` 变大时更新记录，导致 `installedSourceDir` 仍指向已不存在的
+APK（实测旧路径 `Su4Jjx...`，当前路径 `sRH2f...`）；`PackageManager` 视图、`sourceDir`
+与 App 自检全部对不上，是 110/安全提示的额外触发源。
+
+修复：
+
+- `GuestLauncher.launch` 启动前调用 `GuestImporter.refreshInstalledPaths`：同版本且路径变化时只刷新
+  `sourceDir`/split/nativeLibDir/安装时间，不复制 APK；
+- `checkUpdate` / `updateFromDevice` 在“版本未变但路径变化或记录文件不存在”时也触发重新导入；
+- 验证：恢复含旧路径的记录后启动，日志出现
+  `刷新安装路径: com.phoenix.read -> /data/app/~~sRH2f.../base.apk`，记录自动更新。
+
+**（2）原生路径映射加固（仅红果 Guest 启用）**
+
+- `readlink(/proc/self/fd/*)` 的容器数据/设备/外部分区目标反向映射为真机形态：
+  `/data/user/0/<pkg>`、`/data/user_de/0/<pkg>`、`/storage/emulated/0/Android/data/<pkg>`；
+  APK fd 仍映射到真机安装包。
+- 新增可见路径 → 容器目录的输入翻译，覆盖
+  `open/openat/open64/openat64/fopen/fopen64/stat/lstat/access/faccessat/opendir/mkdir/rename/
+  unlink/rmdir/chmod/truncate/realpath/readlink/readlinkat/statfs/statvfs/utimensat`，
+  避免 App 把映射后的路径再次打开时 ENOENT。
+- maps 过滤扩展到 `/proc/self/smaps`、`/proc/self/smaps_rollup`，补齐
+  `open64/openat64/fopen64/readlinkat` 入口；`fopen` 的 maps/smaps 读取改为返回过滤后的 memfd。
+
+**（3）110 归因实验（仍未消除）**
+
+| 实验 | 结果 |
+| --- | --- |
+| 全新 MuMu 实例（23127PN0CC）+ 单次安装 + 最新模块 | 红果冷启动仍 **3×`bookmall/tab` 110**；`VT-TOAST suppressed 0x7f06130f`、`VT-TEXT suppressed` 生效，界面无“当前版本不安全”；feed/完整短剧播放正常 |
+| root 将容器数据 bind-mount 到 `/data/user/0/com.phoenix.read`（属主/内容自洽） | 仍 3×110 —— 排除“真实数据目录的属主/内容”信号 |
+| 让 `ApplicationInfo.dataDir` 直接返回 `/data/user/0/<pkg>`（配合 bind-mount） | native 初始化在 `libhoudini`/`libmmkv.so` 崩溃（`files/mmkv` ENOENT，tombstone signal 11）；native 组件会绕过 libc hook 直接按 dataDir 访问，完整 IO 虚拟化在无 root 容器内不可行，已回退 |
+
+结论：110 是 `bookmall/tab` 专属的服务端防盗版/风控决策，与本机 profile、数据目录属主无关；
+feed、短剧播放等其它接口正常。最新模块能抑制**可见提示**，但服务器仍返回 110。
+
+**（4）与 VMOS 的本质差异**
+
+VMOS 能正常使用红果，是因为 Guest 是**独立 Android 用户空间**：真实 per-app UID、
+真实 `/data/user/0/<pkg>`、没有宿主进程内的 LSPlant/Xposed 注入，从 App 视角就是一台新设备。
+无 root 容器运行在宿主 UID 内，内核 UID、dataDir、maps/fd 只能靠 hook 伪造，native 反篡改与
+直连 syscall 可以绕过；VMOS 的性能代价正是换来了这层真实隔离。
+需要稳定通过 `bookmall` 时，可选：root + LSPosed/真实 UID 容器，或保留“提示抑制 + 自动重试”
+兼容层（观感可用，但服务器判定仍在）。
+
+**（5）验证环境**
+
+MuMu 实例 0（SM-S9110，旧 profile）与实例 1（23127PN0CC，新 profile），Android 15，
+红果 7.4.1.32，最新示例模块；关键证据：`刷新安装路径`、`VT-TOAST suppressed`、
+`VT-TEXT suppressed`、`VT-NET code=110`、`tombstone_00`（libhoudini/libmmkv）。
+
+#### 3.6.10 网络路径与签名归因（2026-10-28）
+
+为验证“切断本地检测上报即可屏蔽”的假设，对红果冷启动做了完整请求观测（示例模块只读 hook）：
+
+- 卸载示例模块后，VT 侧单 hook 计数：每次冷启动仍 **4×110**，与模块无关。
+- 首个 bookmall 请求是畸形 URL
+  `https://reading.snssdk.com//reading/bookapi/bookmall/tab/v`，安全头为空；
+  随后重试走 `https://api5-normal-sinfonlineb.fqnovel.com/reading/bookapi/bookmall/tab/v`，带
+  `X-Argus=8 / X-Medusa≈1200 / X-Gorgon / X-Helios / X-Ladon / X-Khronos / Cookie=405`。
+- 三种切断/改写实验：阻断 `device_register`、阻断畸形首请求、把畸形 URL 改写到 fqnovel（单斜杠）：
+  110 仍为 3 次。说明服务端拒绝的是**带签名的 bookmall 请求本身**，不是某条独立上报；
+  首请求只是更早失败，重试请求同样被拒。
+- `device_register` 的 body 是 `application/octet-stream;tt-data=a` 加密体（1382B），无法直接改字段。
+- `dl_iterate_phdr` 过滤宿主库后 110 不变；`ApplicationInfo.dataDir` 改为真机路径
+  （配 bind-mount 与预建 `files/mmkv`）仍在 libhoudini/libmmkv 原生崩溃，无法在不触发完整性检查的前提下伪造 dataDir。
+
+结论：本地检测数据与请求签名绑定（x-argus/x-medusa 由 SecSDK 按进程环境生成），
+“切断发送路径”只能拒绝请求/失去内容，不能让服务端放行；要改变判定必须改变签名时的客户端环境
+（Xposed/LSPlant 痕迹、设备身份），这是下一步方向。
+
+#### 3.6.11 虚拟设备身份突破：bookmall 110 归零（2026-10-28）
+
+沿 3.6.10 的结论（110 随签名上报、切网络无效），改为让 Guest 成为**另一台虚拟设备**（VMOS 的本质）：
+
+- **身份层**：为红果 Guest 生成稳定独立的 SSAID、serial、MAC、IMEI；真机存在 `com.android.id.impl.IdProviderImpl`，
+  OAID 由该类接管（MuMu 缺失，暂未覆盖）；
+- **系统属性层**：native hook `__system_property_get`，虚拟化 `ro.product.model/brand/device/manufacturer/product.*`、
+  `ro.build.fingerprint/display.id`、`ro.serialno/ro.boot.serialno`；
+- **Java 层**：通过 JNI 回写 `Build.MODEL/BRAND/DEVICE/MANUFACTURER/FINGERPRINT/DISPLAY/SERIAL/PRODUCT/ID`，
+  与 SSAID/serial 保持一致；
+- **档案策略**：MuMu 使用 Pixel 7 等虚拟档案；真机使用**真机 Build 字段 + 虚拟 serial/SSAID/MAC/IMEI**，
+  避免真机 ABI/屏幕/ROM 与虚拟机型不一致引入新信号；
+- **可轮换**：标识由 `hostId + sourcePackage + importedAt + salt` 派生（salt 存于 Guest dataDir）；
+  更换档案后清空 Guest 数据，让 BDInstall 以新设备身份重新注册。
+
+结果（MuMu Android 15，红果 7.4.1.32，示例模块启用）：
+
+| 场景 | 结果 |
+| --- | --- |
+| 清数据 + 虚拟身份首启 | **0×110**，`device profile applied=true`，feed 正常 |
+| 连续 8 次 force-stop/重启（不清理） | 每轮 **0×110**，提示抑制 0 次（没有 110 可抑制） |
+| 再次全新清数据启动 | **0×110** |
+| 点开完整短剧 | 0×110；随后出现“验证过于频繁[5009][502]”滑块，属高频测试触发的服务端限流，不是 110 |
+
+**真机验证（2026-10-28，Xiaomi 23116PN5BC / HyperOS 3 / Android 16 / arm64，红果 7.4.2.32，无 root）**：
+
+- `device profile applied=true`（真机 Build：23116PN5BC / Xiaomi / shennong / HyperOS 指纹），
+  OAID hooks=3（真机存在 `com.android.id.impl.IdProviderImpl`，MuMu 上缺失）；
+- 连续 4 次冷启动 + 打开短剧详情页：**0×110、0 提示**，feed 正常；
+- 清 Guest 数据 + 重新同意隐私后首启：**0×110、0 提示**，feed 正常（重新注册场景已验证）；
+- **冻结基线复测（2026-10-28 21:09 / 21:14，两次）**：移除输入法实验代码后重建 arm64 基线，
+  真机冷启动 → 剧场/书城页：`bookmall/tab/v` 带完整 x-argus/x-medusa 签名正常返回，
+  **0×110、0 提示**；日志无 `VT-IME` 痕迹，确认基线不含输入实验；
+- releaseTest 包不可 `run-as`，新增 debug `dumplog` 动作把日志复制到
+  `/sdcard/Android/data/io.vt.framework/files/diag/` 供 adb 拉取；
+- 真机全屏播放器未完整走通（真机 UI 交互与 MuMu 不同），MuMu 上已验证完整播放；
+  官方 App 的数据未被修改。
+
+对比：3.6.9 的同机同数据基线为 3–4×110；3.6.10 的切网络/改 URL 方案仍为 3×110。
+说明服务端风险判定确实绑定设备身份；把 Guest 做成“独立虚拟设备”后，bookmall 不再被拒。
+
+**注意**：
+
+- 这是无 root、未改 APK 的方案；没有伪造签名/内容授权，只虚拟化了客户端设备身份。
+- 真机最终采用“真机 Build + 虚拟标识”，不再硬编码 Pixel 7；MuMu 仍用虚拟档案。
+  其他应用与长时间稳定性仍需验证。
+- 输入法修复期间曾出现 110 回归：当时同时加入了窗口 `packageName` 伪装的输入法实验；
+  回退实验本身没有立即恢复，最终通过切换真机档案 + 轮换标识 + 清数据恢复。
+  因果关系尚未证明，但冻结基线明确**不包含**窗口归属/输入法实验代码；
+  后续输入修复必须以最小 hook 独立 A/B，禁止与身份层改动混在同一次构建。
+- 输入框聚焦会触发剪贴板 AppOps 的 `SecurityException`（Guest 包名不属于宿主 UID），
+  且输入法 served view 为空导致键盘不弹；两者仍待修复，不在本基线内。
+- “验证过于频繁”是独立的服务端限流，冷却或更换设备档案后可恢复，不代表 110 回归。
+
 ## 4. 目标应用阻塞项
 
 ### 抖音（`com.ss.android.ugc.aweme`）

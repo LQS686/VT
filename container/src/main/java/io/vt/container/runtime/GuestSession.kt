@@ -1182,7 +1182,11 @@ private fun buildApplicationInfo(): ApplicationInfo {
                     val realApk = record.installedSourceDir?.takeIf { it.isNotBlank() }
                         ?: record.baseApk().orEmpty()
                     val shim = io.vt.xposed.VtNative.installEnvShim(
-                        host.packageName, record.sourcePackage, realApk
+                        host.packageName, record.sourcePackage, realApk,
+                        record.dataDir,
+                        record.deviceProtectedDataDir.takeIf { it.isNotBlank() }
+                            ?: (record.dataDir + "_de"),
+                        File(record.dataDir, "external").absolutePath
                     )
                     XposedLog.log("env shim installed=$shim apk=$realApk")
                 }.onFailure { XposedLog.log("native crash handler failed: $it") }
