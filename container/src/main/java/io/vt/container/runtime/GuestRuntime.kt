@@ -151,6 +151,8 @@ object GuestRuntime {
                 installBytedanceDiagnostics(it)
                 hookDragonNetworkDiagnostics(it)
                 hookDeviceIdentity(it)
+                hookAppLogIdentity(it)
+                hookRpcCommonIds(it)
                 hookClipboardPackage(it, host.packageName)
                 hookImeEditorPackage(it, host.packageName)
             }
@@ -298,6 +300,7 @@ object GuestRuntime {
                 }.getOrDefault(-9999)
                 if (code == 110) {
                     XposedLog.log("VT-DIAG code=110 raw=$raw url=$url")
+                    android.util.Log.e("VT-DIAG", "code=110 raw=$raw url=${url.take(200)}")
                 }
             }
         }
@@ -327,7 +330,11 @@ object GuestRuntime {
         val device: String,
         val manufacturer: String,
         val fingerprint: String,
-        val display: String
+        val display: String,
+        val iid: String,
+        val did: String,
+        val clientUdid: String,
+        val openUdid: String
     )
 
     private val deviceProfiles = listOf(
@@ -339,8 +346,70 @@ object GuestRuntime {
     private val deviceIdentities =
         java.util.concurrent.ConcurrentHashMap<String, GuestDeviceIdentity>()
 
+    private fun loadPersistedIdentity(file: java.io.File): GuestDeviceIdentity? {
+        if (!file.isFile) return null
+        return try {
+            val p = java.util.Properties()
+            file.inputStream().use { p.load(it) }
+            GuestDeviceIdentity(
+                androidId = p.getProperty("androidId") ?: return null,
+                oaid = p.getProperty("oaid") ?: return null,
+                vaid = p.getProperty("vaid") ?: return null,
+                aaid = p.getProperty("aaid") ?: return null,
+                serial = p.getProperty("serial") ?: return null,
+                mac = p.getProperty("mac") ?: return null,
+                imei = p.getProperty("imei") ?: return null,
+                model = p.getProperty("model") ?: return null,
+                brand = p.getProperty("brand") ?: return null,
+                device = p.getProperty("device") ?: return null,
+                manufacturer = p.getProperty("manufacturer") ?: return null,
+                fingerprint = p.getProperty("fingerprint") ?: return null,
+                display = p.getProperty("display") ?: return null,
+                iid = p.getProperty("iid") ?: return null,
+                did = p.getProperty("did") ?: return null,
+                clientUdid = p.getProperty("clientUdid") ?: return null,
+                openUdid = p.getProperty("openUdid") ?: return null
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun storePersistedIdentity(
+        file: java.io.File,
+        identity: GuestDeviceIdentity
+    ) {
+        runCatching {
+            file.parentFile?.mkdirs()
+            val p = java.util.Properties()
+            p["androidId"] = identity.androidId
+            p["oaid"] = identity.oaid
+            p["vaid"] = identity.vaid
+            p["aaid"] = identity.aaid
+            p["serial"] = identity.serial
+            p["mac"] = identity.mac
+            p["imei"] = identity.imei
+            p["model"] = identity.model
+            p["brand"] = identity.brand
+            p["device"] = identity.device
+            p["manufacturer"] = identity.manufacturer
+            p["fingerprint"] = identity.fingerprint
+            p["display"] = identity.display
+            p["iid"] = identity.iid
+            p["did"] = identity.did
+            p["clientUdid"] = identity.clientUdid
+            p["openUdid"] = identity.openUdid
+            file.outputStream().use { p.store(it, null) }
+        }
+    }
+
     private fun guestDeviceIdentity(current: GuestSession): GuestDeviceIdentity =
         deviceIdentities.computeIfAbsent(current.record.id) {
+            val identityFile = java.io.File(current.record.dataDir, ".vt_identity.properties")
+            loadPersistedIdentity(identityFile)?.let { id ->
+                XposedLog.log("VT-ID persisted serial=${id.serial}")
+                return@computeIfAbsent id
+            }
             val hostId = runCatching {
                 android.provider.Settings.Secure.getString(
                     hostApplication?.contentResolver, "android_id"
@@ -372,6 +441,10 @@ object GuestRuntime {
                 return text.substring(0, 8) + "-" + text.substring(8, 12) + "-" +
                     text.substring(12, 16) + "-" + text.substring(16, 20) + "-" +
                     text.substring(20)
+            }
+            fun decimal(offset: Int): String {
+                val value = java.nio.ByteBuffer.wrap(digest, offset, 8).long and Long.MAX_VALUE
+                return (value % 9_000_000_000_000_000L + 1_000_000_000_000_000L).toString()
             }
             val imei = buildString {
                 append("86")
@@ -412,11 +485,17 @@ object GuestRuntime {
                 device = profile.device,
                 manufacturer = profile.manufacturer,
                 fingerprint = fingerprint,
-                display = display
+                display = display,
+                iid = decimal(84),
+                did = decimal(92),
+                clientUdid = uuid(100),
+                openUdid = hex(116, 8)
             ).also { id ->
+                storePersistedIdentity(identityFile, id)
                 XposedLog.log(
                     "VT-ID model=${id.model} androidId=${id.androidId} oaid=${id.oaid} " +
-                        "serial=${id.serial} mac=${id.mac} salt=${salt.take(8)}"
+                        "serial=${id.serial} mac=${id.mac} iid=${id.iid} did=${id.did} " +
+                        "salt=${salt.take(8)}"
                 )
             }
         }
@@ -531,6 +610,108 @@ object GuestRuntime {
             XposedLog.log("VT-ID oaid class=$className methods=${methods.size} hooks=$oaidHooks")
         }
         XposedLog.log("VT-ID hooks installed: oaid=$oaidHooks")
+    }
+
+    /**
+     * AppLog 的 iid/device_id 是服务端识别“安装”的主键，必须与虚拟设备身份一起轮换；
+     * 否则换 SSAID/serial 后旧安装标识仍会把新身份关联到已标记的旧会话。
+     */
+    private fun hookAppLogIdentity(current: GuestSession) {
+        if (current.record.sourcePackage != "com.phoenix.read") return
+        val identity = guestDeviceIdentity(current)
+        val cls = runCatching {
+            Class.forName("com.bytedance.applog.AppLog", false, current.classLoader)
+        }.getOrNull() ?: run {
+            XposedLog.log("VT-APPID AppLog class missing")
+            return
+        }
+        val values = mapOf(
+            "getIid" to identity.iid,
+            "getDid" to identity.did,
+            "getClientUdid" to identity.clientUdid,
+            "getOpenUdid" to identity.openUdid
+        )
+        var hooks = 0
+        val seen = java.util.Collections.synchronizedSet(HashSet<String>())
+        for ((name, value) in values) {
+            for (method in cls.declaredMethods) {
+                if (method.name != name || method.parameterCount != 0 ||
+                    method.returnType != String::class.java
+                ) continue
+                hooks += runCatching {
+                    XposedBridge.hookMethod(
+                        method,
+                        object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                                param.result = value
+                                if (seen.size < 8 && seen.add(name)) {
+                                    XposedLog.log("VT-APPID $name -> $value")
+                                }
+                            }
+                        }
+                    )
+                    1
+                }.getOrDefault(0)
+            }
+        }
+        XposedLog.log("VT-APPID hooks=$hooks iid=${identity.iid} did=${identity.did}")
+    }
+
+    /**
+     * bookmall/reader 的 URL 由 ApiProcessHook 追加 iid/device_id，若沿用旧安装标识，
+     * 新设备身份仍会被旧风险会话关联。仅在 URL 返回后、签名前替换这两个参数。
+     */
+    private fun hookRpcCommonIds(current: GuestSession) {
+        if (current.record.sourcePackage != "com.phoenix.read") return
+        val identity = guestDeviceIdentity(current)
+        val cls = runCatching {
+            Class.forName("td3.a", false, current.classLoader)
+        }.getOrNull() ?: run {
+            XposedLog.log("VT-RPCID td3.a missing")
+            return
+        }
+        val seen = java.util.Collections.synchronizedSet(HashSet<String>())
+        var hooks = 0
+        for (method in cls.declaredMethods) {
+            if (method.name != "addCommonParams" ||
+                method.returnType != String::class.java ||
+                method.parameterTypes.firstOrNull() != String::class.java
+            ) continue
+            hooks += runCatching {
+                XposedBridge.hookMethod(
+                    method,
+                    object : XC_MethodHook() {
+                        override fun afterHookedMethod(param: MethodHookParam<*>) {
+                            val url = param.result as? String ?: return
+                            val rewritten = rewriteIds(url, identity)
+                            if (rewritten == url) return
+                            param.result = rewritten
+                            if (seen.size < 10 && seen.add(url.substringBefore('?'))) {
+                                XposedLog.log(
+                                    "VT-RPCID rewrite iid=${identity.iid} did=${identity.did}"
+                                )
+                            }
+                        }
+                    }
+                )
+                1
+            }.getOrDefault(0)
+        }
+        XposedLog.log("VT-RPCID hooks=$hooks")
+    }
+
+    private fun rewriteIds(url: String, identity: GuestDeviceIdentity): String {
+        var out = url
+        out = out.replace(Regex("([?&])iid=[^&]*")) {
+            "${it.groupValues[1]}iid=${identity.iid}"
+        }
+        out = out.replace(Regex("([?&])device_id=[^&]*")) {
+            "${it.groupValues[1]}device_id=${identity.did}"
+        }
+        out = out.replace(Regex("([?&])install_id=[^&]*")) {
+            "${it.groupValues[1]}install_id=${identity.iid}"
+        }
+        return out
     }
 
     /**

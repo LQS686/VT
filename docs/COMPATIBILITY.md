@@ -836,6 +836,33 @@ feed → 剧场 → 搜索页，键盘正常弹出；`adb shell input text hello
 并删除 `.vt_identity_salt` 后才算新身份。高频冷启动/直接拉起 Activity 会加速身份被标记，
 最终验证应使用新身份并减少启动次数。
 
+#### 3.6.13 安装标识一致性与稳定性（2026-10-28）
+
+3.6.11/3.6.12 后仍复现：同一虚拟身份使用一段时间后，下一次冷启动 `bookmall/tab` 偶发 1×110。
+进一步定位到安装标识未随设备身份轮换：
+
+- AppLog `getIid/getDid/getClientUdid/getOpenUdid` 仍返回旧安装值（`iid=2398507831721528` 等），
+  即使清 `dataDir/data_de` 也不变；服务端按安装标识关联风险状态；
+- `bookmall/tab` 的 URL 由 `td3.a.addCommonParams`（ApiProcessHook）追加 `iid/device_id`；
+- 修复：把 `iid/did/clientUdid/openUdid` 纳入 `GuestDeviceIdentity`（由身份摘要派生），
+  hook AppLog getters；在 `addCommonParams` 返回后、签名前替换 URL 中的
+  `iid/device_id/install_id`；虚拟身份落盘 `.vt_identity.properties`，
+  升级/重导入不再自动换设备身份；
+- 返回 Guest 时优先 `moveTaskToFront` 恢复已有任务（`REORDER_TASKS`），避免重复创建会话；
+- 清数据同时删 `dataDir/data_de` 和身份文件，保证换新设备 + 新安装标识；
+- debug 日志复制新增广播接收器，验证时不再启动 Activity 打断 Guest；110 同时镜像到 logcat。
+
+真机验证（Xiaomi 23116PN5BC，红果 7.4.2.32，新身份 `serial=VT652BA17941`，
+`iid=7408538522013186` / `did=9817739131294700`）：
+
+- 首次启动 → 3 次 force-stop 冷启动 → 剧场 → 搜索输入，全部 **0×110、0 提示**；
+- 冷启动日志 `VT-ID persisted`，请求 URL 中 `iid/device_id` 为虚拟值；
+- 热恢复日志 `恢复 Guest 任务`，未新增 profile，键盘与输入正常。
+
+注意：服务端风险是状态化的；短时间大量前后台切换仍可能触发风控。
+最终验收应使用新身份并避免高频重启；若被标记，用“清除数据”（含 `data_de`）换新身份。
+`td3.a` 是混淆类名，App 升级后需复核 URL 重写是否仍命中。
+
 ## 4. 目标应用阻塞项
 
 ### 抖音（`com.ss.android.ugc.aweme`）

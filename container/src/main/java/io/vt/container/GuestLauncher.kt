@@ -20,6 +20,10 @@ class GuestLauncher(
         val refreshed = runCatching {
             GuestImporter(context, store).refreshInstalledPaths(guest)
         }.getOrDefault(guest)
+        // 用户从桌面再次进入时优先回到原任务，避免重复创建 Guest Activity/会话。
+        if (activityClass == null && resumeExistingTask(refreshed)) {
+            return LaunchOutcome.Success
+        }
         val launcher = activityClass ?: refreshed.launcherActivity
             ?: return LaunchOutcome.Failure("该应用没有可启动的 Activity")
         val slot = acquireSlot(refreshed.id)
@@ -39,6 +43,21 @@ class GuestLauncher(
             XposedLog.log(t)
             LaunchOutcome.Failure(t.message ?: "启动失败")
         }
+    }
+
+    private fun resumeExistingTask(guest: GuestRecord): Boolean {
+        val manager = context.getSystemService(ActivityManager::class.java) ?: return false
+        val task = runCatching {
+            manager.appTasks.firstOrNull {
+                it.taskInfo?.baseIntent?.getStringExtra(GuestSession.EXTRA_GUEST_ID) == guest.id
+            }
+        }.getOrNull() ?: return false
+        if (guestProcesses(guest).isEmpty()) return false
+        return runCatching {
+            manager.moveTaskToFront(task.taskInfo.taskId, 0)
+            XposedLog.log("恢复 Guest 任务: task=${task.taskInfo.taskId} ${guest.label}")
+            true
+        }.getOrDefault(false)
     }
 
     fun stop(guest: GuestRecord) {

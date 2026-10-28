@@ -2,5 +2,12 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application>
         <activity android:name=".DebugControlActivity" android:exported="true" />
+        <receiver
+            android:name=".DebugDumpReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="io.vt.framework.DEBUG_DUMP" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>
