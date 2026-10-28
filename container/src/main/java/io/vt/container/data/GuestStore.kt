@@ -81,7 +81,8 @@ class GuestStore private constructor(context: Context) {
         val current = _guests.value.toMutableList()
         val index = current.indexOfFirst { it.id == id }
         if (index < 0) return
-        current[index].enabledModules = modules.toMutableSet()
+        // StateFlow 用 equals 判定变化；原地改同一个 GuestRecord 不会触发重组。
+        current[index] = current[index].copy(enabledModules = modules.toMutableSet())
         persist(current)
     }
 
@@ -90,7 +91,7 @@ class GuestStore private constructor(context: Context) {
         val current = _guests.value.toMutableList()
         val index = current.indexOfFirst { it.id == id }
         if (index < 0) return
-        current[index].autoUpdate = enabled
+        current[index] = current[index].copy(autoUpdate = enabled)
         persist(current)
     }
 
