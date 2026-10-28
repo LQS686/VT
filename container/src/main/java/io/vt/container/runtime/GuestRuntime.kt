@@ -334,7 +334,9 @@ object GuestRuntime {
         val iid: String,
         val did: String,
         val clientUdid: String,
-        val openUdid: String
+        val openUdid: String,
+        val contentIid: String,
+        val contentDid: String
     )
 
     private val deviceProfiles = listOf(
@@ -343,8 +345,44 @@ object GuestRuntime {
         DeviceProfile("23127PN0CC", "Xiaomi", "houji", "Xiaomi")
     )
 
+    private data class AppInstallIdentity(
+        val iid: String,
+        val did: String,
+        val clientUdid: String?,
+        val openUdid: String?
+    )
+
     private val deviceIdentities =
         java.util.concurrent.ConcurrentHashMap<String, GuestDeviceIdentity>()
+
+    /**
+     * Passport/安全签名会同时读取 AppLog 的安装标识与请求 URL 中的 iid/device_id。
+     * 若二者被容器改成两组不同的随机值，服务端会以 403/-1005 拒绝发码。
+     * 以 App 自己已落盘的安装标识为准，保证 URL、Cookie、签名一致。
+     */
+    private fun readAppInstallIdentity(dataDir: String): AppInstallIdentity? {
+        val stats = runCatching {
+            java.io.File(dataDir, "shared_prefs/applog_stats.xml").takeIf { it.isFile }?.readText()
+        }.getOrNull() ?: return null
+        fun value(key: String): String? = Regex(
+            "<string name=\"$key\">([^<]+)</string>"
+        ).find(stats)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }
+        val iid = value("install_id") ?: return null
+        val did = value("device_id") ?: return null
+        val ug = runCatching {
+            java.io.File(dataDir, "shared_prefs/ug_install_op_pref.xml")
+                .takeIf { it.isFile }?.readText()
+        }.getOrNull()?.replace("&quot;", "\"")
+        fun ugValue(key: String): String? = ug?.let {
+            Regex("\"$key\":\"([^\"]+)\"").find(it)?.groupValues?.get(1)
+        }
+        return AppInstallIdentity(
+            iid = iid,
+            did = did,
+            clientUdid = ugValue("cliend_udid") ?: ugValue("client_udid"),
+            openUdid = ugValue("openudid")
+        )
+    }
 
     private fun loadPersistedIdentity(file: java.io.File): GuestDeviceIdentity? {
         if (!file.isFile) return null
@@ -368,7 +406,9 @@ object GuestRuntime {
                 iid = p.getProperty("iid") ?: return null,
                 did = p.getProperty("did") ?: return null,
                 clientUdid = p.getProperty("clientUdid") ?: return null,
-                openUdid = p.getProperty("openUdid") ?: return null
+                openUdid = p.getProperty("openUdid") ?: return null,
+                contentIid = p.getProperty("contentIid") ?: p.getProperty("iid") ?: return null,
+                contentDid = p.getProperty("contentDid") ?: p.getProperty("did") ?: return null
             )
         } catch (_: Throwable) {
             null
@@ -399,12 +439,14 @@ object GuestRuntime {
             p["did"] = identity.did
             p["clientUdid"] = identity.clientUdid
             p["openUdid"] = identity.openUdid
+            p["contentIid"] = identity.contentIid
+            p["contentDid"] = identity.contentDid
             file.outputStream().use { p.store(it, null) }
         }
     }
 
-    private fun guestDeviceIdentity(current: GuestSession): GuestDeviceIdentity =
-        deviceIdentities.computeIfAbsent(current.record.id) {
+    private fun guestDeviceIdentity(current: GuestSession): GuestDeviceIdentity {
+        val identity = deviceIdentities.computeIfAbsent(current.record.id) {
             val identityFile = java.io.File(current.record.dataDir, ".vt_identity.properties")
             loadPersistedIdentity(identityFile)?.let { id ->
                 XposedLog.log("VT-ID persisted serial=${id.serial}")
@@ -489,7 +531,9 @@ object GuestRuntime {
                 iid = decimal(84),
                 did = decimal(92),
                 clientUdid = uuid(100),
-                openUdid = hex(116, 8)
+                openUdid = hex(116, 8),
+                contentIid = decimal(84),
+                contentDid = decimal(92)
             ).also { id ->
                 storePersistedIdentity(identityFile, id)
                 XposedLog.log(
@@ -499,6 +543,32 @@ object GuestRuntime {
                 )
             }
         }
+
+        val appIds = readAppInstallIdentity(current.record.dataDir) ?: return identity
+        if (identity.iid == appIds.iid && identity.did == appIds.did &&
+            (appIds.clientUdid == null || identity.clientUdid == appIds.clientUdid) &&
+            (appIds.openUdid == null || identity.openUdid == appIds.openUdid)
+        ) {
+            return identity
+        }
+        val aligned = identity.copy(
+            iid = appIds.iid,
+            did = appIds.did,
+            clientUdid = appIds.clientUdid ?: identity.clientUdid,
+            openUdid = appIds.openUdid ?: identity.openUdid,
+            contentIid = identity.contentIid,
+            contentDid = identity.contentDid
+        )
+        deviceIdentities[current.record.id] = aligned
+        runCatching {
+            storePersistedIdentity(
+                java.io.File(current.record.dataDir, ".vt_identity.properties"),
+                aligned
+            )
+        }
+        XposedLog.log("VT-ID aligned to app install iid=${aligned.iid} did=${aligned.did}")
+        return aligned
+    }
 
     private fun hookDeviceIdentity(current: GuestSession) {
         if (current.record.sourcePackage != "com.phoenix.read") return
@@ -618,6 +688,10 @@ object GuestRuntime {
      */
     private fun hookAppLogIdentity(current: GuestSession) {
         if (current.record.sourcePackage != "com.phoenix.read") return
+        if (readAppInstallIdentity(current.record.dataDir) == null) {
+            XposedLog.log("VT-APPID skipped: app install ids missing")
+            return
+        }
         val identity = guestDeviceIdentity(current)
         val cls = runCatching {
             Class.forName("com.bytedance.applog.AppLog", false, current.classLoader)
@@ -663,6 +737,10 @@ object GuestRuntime {
      */
     private fun hookRpcCommonIds(current: GuestSession) {
         if (current.record.sourcePackage != "com.phoenix.read") return
+        if (readAppInstallIdentity(current.record.dataDir) == null) {
+            XposedLog.log("VT-RPCID skipped: app install ids missing")
+            return
+        }
         val identity = guestDeviceIdentity(current)
         val cls = runCatching {
             Class.forName("td3.a", false, current.classLoader)
@@ -683,12 +761,24 @@ object GuestRuntime {
                     object : XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam<*>) {
                             val url = param.result as? String ?: return
-                            val rewritten = rewriteIds(url, identity)
+                            // Passport/安全接口必须与 App 内真实安装标识一致，否则 403；
+                            // 内容接口继续使用虚拟安装标识，维持 110 基线。
+                            if (url.contains("security.snssdk.com") ||
+                                url.contains("/passport/")
+                            ) {
+                                return
+                            }
+                            val content = identity.copy(
+                                iid = identity.contentIid,
+                                did = identity.contentDid
+                            )
+                            val rewritten = rewriteIds(url, content)
                             if (rewritten == url) return
                             param.result = rewritten
                             if (seen.size < 10 && seen.add(url.substringBefore('?'))) {
                                 XposedLog.log(
-                                    "VT-RPCID rewrite iid=${identity.iid} did=${identity.did}"
+                                    "VT-RPCID rewrite contentIid=${content.iid} " +
+                                        "contentDid=${content.did}"
                                 )
                             }
                         }

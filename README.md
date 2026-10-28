@@ -230,8 +230,13 @@ scripts/             adb/OCR UI 自动化与冒烟场景
   真机 Xiaomi 23116PN5BC（Android 16 / arm64，红果 7.4.2.32，无 root）采用**真机 Build + 虚拟标识**：
   4 次冷启动 + 清数据重新注册 + 详情页 0×110、0 提示；2026-10-28 重建冻结基线后再次冷启动 + 书城页复测 0×110。
   这验证了 VMOS 的本质是“独立虚拟设备身份”，不是容器藏得更好；仍待其他应用与 OAID 场景验证。
-  MuMu 对番茄 7.4.1.32/抖音 36.4.0 的新 native 不兼容（原生崩溃），
-  这两款必须在真实 arm64 设备验证（见兼容性 3.6.7）。
+  **2026-10-29 更正（3.6.14）**：此前 MuMu 上的“抖音原生 SIGSEGV / 番茄空白”至少部分被残留全局代理
+  `127.0.0.1:8080` 混淆。清除代理并重启后，抖音 36.4.0 Guest 可进推荐流/播放、番茄 Guest 书城与正文可用；
+  抖音 `:push` 子进程栈溢出、红果播放 RPC 仍为独立问题，真实 arm64 设备仍是最终验收环境。
+  **2026-10-29 红果登录修复（3.6.15）**：Guest 手机号发码已通过（HTTP 200、`success=true`）；
+  根因是 Guest 把 AppLog iid/did 改成随机虚拟值，而 App Cookie/Passport 仍用真实 install_id，
+  导致 403/-1005。修复为 Passport 对齐 App 落盘的真实安装标识，内容接口继续用虚拟 iid/did；
+  剧场/榜单无 110。完整登录仍需用户输入短信验证码，登录后的正文/支付链路待验证。
 
 - **多进程 Guest**：Activity 可路由到第二个进程；跨进程 **Service** 已可通过宿主 StubService 启动/绑定
   （抖音 Push/WsChannel 已实际使用），但跨进程 Provider/Receiver 与 >2 进程槽仍未完成。
@@ -239,10 +244,10 @@ scripts/             adb/OCR UI 自动化与冒烟场景
   红果短剧在虚拟设备身份基线（3.6.11）下可浏览推荐流、书城并播放短剧，`bookmall/tab` 110 归零；
   输入法键盘已在 3.6.12 修复；安装标识与热恢复见 3.6.13（新身份多次冷启动/搜索均 0×110）；
   番茄小说首会话可浏览书城/书籍详情并阅读正文，但正文接口同样受服务端风控影响。
-  MuMu 实测（2026-10-26）：番茄 7.1.9.32 书城/详情/第 1 章正文可读，连续 3 轮
-  PID stop/relaunch 110=0，第 4 次启动出现 1 次 `bookmall/tab` 110（Toast 一闪）；
-  抖音 36.4.0 官方能到隐私页，VT Guest 在 Splash 后原生 SIGSEGV
-  （ExitInfo `SIGNALED status=11`），需真机/目标版本复测。
+  MuMu 实测（2026-10-29，清理残留代理后）：番茄 7.1.9.32 官方与 Guest 书城/详情/Reader 可用，
+  偶发 110 被抑制；抖音 36.4.0 Guest 可进推荐流并播放/上滑，主进程无 SIGSEGV，
+  但 `:push` 子进程仍有 TokenObjectProvider 栈溢出（系统弹 Application Error）。
+  旧“Splash 后原生 SIGSEGV”记录受代理污染影响，需在干净代理环境复核。
   这是无 root 容器无法可靠绕过的风控/防盗版链，账号/支付/子进程 Provider 亦未验证。
   启动回归（Guest `getOpPackageName` 与内核 UID 不一致触发 `ActivityTaskManager` 归属拒绝）已于
   2026-10-26 修复；停止/清数据已改为按 PID 终止并确认退出（见兼容性 3.6.5）。

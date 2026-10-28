@@ -20,7 +20,7 @@
 | 兼容主流 Android 版本 | ⚠️ | minSdk 28；Android 15 x86_64 模拟器与 **Android 16 arm64 真机（HyperOS）** 均有验证；Android 9–14 未逐一实测 |
 | 兼容主流 Xposed 模块 | ⚠️ | 兼容 legacy API 82 的常见反射 Hook；资源替换、新版 libxposed API、模块 prefs 写入不完整 |
 | 真实第三方应用 | ✅（主进程） | NewPipe 0.29.1（主界面/设置/Service/模块注入）；Telegram 13.1.0（引导/手机号/代理设置/原生库/权限） |
-| 兼容主流应用（抖音/番茄等） | ⚠️ 部分 | 抖音 40.7.0：推荐流/视频/模块/跨进程 Service；红果短剧：首会话推荐流+短剧播放；番茄小说：首会话推荐流/书籍详情+**正文可读**（屏蔽 Metasec 反 Hook 采样后，见 3.6.4）。干净对照确认：官方直装同机正常，而 Guest 首请求即可能被服务端 `ILLEGAL_ACCESS`（110）拒绝并弹盗版 Toast（3.6.5）。账号登录/支付/长稳未验证 |
+| 兼容主流应用（抖音/番茄等） | ⚠️ 部分 | 抖音 40.7.0：推荐流/视频/模块/跨进程 Service；红果短剧：首会话推荐流+短剧播放；番茄小说：首会话推荐流/书籍详情+**正文可读**（屏蔽 Metasec 反 Hook 采样后，见 3.6.4）。干净对照确认：官方直装同机正常，而 Guest 首请求即可能被服务端 `ILLEGAL_ACCESS`（110）拒绝并弹盗版 Toast（3.6.5）。红果 MuMu 手机号发码已通过（3.6.15）；完整登录/支付/长稳未验证 |
 | 不含游戏 | ✅ | 导入列表过滤 `CATEGORY_GAME` 与系统应用；未做游戏兼容 |
 
 ## 2. 已验证矩阵
@@ -538,6 +538,10 @@ if (i19 == 2) {
   Guest 原生调用方（`libhoudini`/metasec/应用库），ART/framework 的 maps 读取不再被替换，
   仍不能救 7.4.1.32；旧版 7.1.9.32 可读。
 - 抖音 36.4.0 容器版同样在 MuMu 上原生 SIGSEGV；官方直装可到隐私页。
+- **2026-10-29 更正**：MuMu 当时残留了全局代理 `127.0.0.1:8080`（无监听进程）。
+  清理代理并重启后，抖音 36.4.0 Guest 可进入推荐流、播放并上滑切换，主进程无 SIGSEGV；
+  `:push` 子进程仍会栈溢出（见 3.6.14）。本节的“MuMu native 硬阻塞”结论受该环境因素干扰，
+  不能作为最终结论；后续网络兼容性测试必须先确认全局代理为空。
 - 结论：MuMu 只能验证红果的启动/推荐流（干净 profile + shim，110=0），
   番茄 7.4.1.32 与抖音必须在真实 arm64 设备验证；按应用启用 native 诊断
   （红果保留，番茄/抖音关闭）已落地。
@@ -862,6 +866,91 @@ feed → 剧场 → 搜索页，键盘正常弹出；`adb shell input text hello
 注意：服务端风险是状态化的；短时间大量前后台切换仍可能触发风控。
 最终验收应使用新身份并避免高频重启；若被标记，用“清除数据”（含 `data_de`）换新身份。
 `td3.a` 是混淆类名，App 升级后需复核 URL 重写是否仍命中。
+3.6.15 起：Passport 改为与 App 落盘的真实安装标识对齐，内容接口 URL 使用单独的虚拟
+`contentIid/contentDid`；剧场复测仍 0×110。
+
+#### 3.6.14 残留系统代理污染与 MuMu 复测更正（2026-10-29）
+
+MuMu 上番茄与抖音此前的“空白/崩溃”被定位到一个与容器无关的环境问题：抓包试验把 Android
+全局代理写成 `127.0.0.1:8080`，代理进程退出后设置仍残留，所有走该代理的请求都连接被拒。
+
+- 现象：官方番茄与 Guest 番茄都卡在启动页/书城转圈；logcat 出现
+  `java.net.ConnectException: failed to connect to /127.0.0.1 (port 8080) ... ECONNREFUSED`
+  和 `RpcException ... Failed to connect to /127.0.0.1:8080`；
+  VT 侧把这类网络失败映射为 `VT-NET code=-1002 raw=-1` 或 `code=987654321 raw=-1`。
+- 易漏点：`settings get global http_proxy` 返回 `null`，实际键是
+  `global_http_proxy_host=127.0.0.1`、`global_http_proxy_port=8080`；
+  只有 `settings list global | grep -i proxy` 才能看到。
+- 修复：`settings delete global global_http_proxy_host`、`global_http_proxy_port`、
+  `global_http_proxy_exclusion_list`、`global_proxy_pac_url` 后**重启 MuMu**。
+  仅删键并重启应用不够，系统仍缓存旧 ProxyInfo；重启后上述四个键为空。
+- 复测（同一 MuMu Android 15 x86_64，稳定版源码，无代码改动）：
+  - 官方番茄 7.1.9.32：通过隐私页后书城正常加载；
+  - Guest 番茄 7.1.9.32：书城/榜单/封面正常，可打开书籍进入 Reader，第 1 章与下一章正文可见；
+    `bookmall/tab`、`reader/batch_full` 偶发 110 `ILLEGAL_ACCESS`，被 `assertIllegalAccess`
+    抑制，不再整页空白。非登录主流程恢复；
+  - Guest 抖音 36.4.0：进入推荐流，视频播放与上滑切换正常，主进程无 SIGSEGV；
+    `:push` 子进程仍有 `StackOverflowError`（`TokenObjectProvider.query` 与
+    `ContentResolver.query` 经 VT hook 递归，stack size 1038KB），系统记录 Application Error；
+    feed 主流程不受影响；
+  - Guest 红果 7.4.1.32：feed 框架/元数据可加载，但 `POST /novel/player/video_model/v1`
+    在容器内返回 `987654321 raw=-1`（无 TCP 连接），页面提示“网络异常，请稍后再试”；
+    该问题与代理无关，仍需单独定位；
+  - 红果手机号登录：`safe_request_code` 在约 140ms 内返回 `-1005`，logcat 为
+    `ClassNotFoundException: com.bytedance.sdk.account.adapter.bpea.AccountSdkBpeaAdapter`。
+    后续 3.6.15 证实 Bpea 缺失是干扰项（官方同版本同样缺失仍能发码）；真正原因是
+    Passport URL 的 iid/device_id 与 App Cookie/签名的 install_id 不一致，导致 HTTP 403。
+- 结论更正：3.6.7 与第 4 节此前把 MuMu 上的抖音 SIGSEGV、番茄空白归因于
+  “MuMu/houdini native 不兼容”，至少部分被残留代理/网络失败混淆；清理后主流程可运行。
+  抖音 `:push` 崩溃、红果播放 RPC 仍是独立问题；红果 MuMu 发码已由 3.6.15 修复，
+  完整登录待输入验证码验证。MuMu 网络兼容性测试开始前应先确认全局代理为空。
+
+#### 3.6.15 红果 Passport 发码修复：安装标识对齐与内容/登录分流（2026-10-29）
+
+根因不是 Bpea 类，也不是代理或 Build：
+
+- 官方红果 7.4.1.32 在 MuMu 上同样打印
+  `ClassNotFoundException: ...AccountSdkBpeaAdapter`，仍能成功发码；该异常是干扰项。
+- Guest 身份层把 AppLog 的 `iid/did/clientUdid/openUdid` 替换成随机虚拟值，但 App 自己的
+  Cookie/Passport 内部仍保存真实 `install_id/device_id`。Passport 请求 URL 写虚拟
+  `iid/device_id`，Cookie `install_id` 却是真实值，服务端返回 **HTTP 403**，客户端映射成 `-1005`。
+- 把 Build 从虚拟 Pixel 8 改成真实 SM-S9110 后仍 403；问题在安装标识不一致，不在 Build。
+
+修复（`GuestRuntime`，不改 APK、不伪造签名）：
+
+- 启动时读取 Guest 数据内 `shared_prefs/applog_stats.xml` 与
+  `shared_prefs/ug_install_op_pref.xml` 的真实 `install_id/device_id/client_udid/openudid`，
+  写回 `GuestDeviceIdentity` 的 `iid/did/clientUdid/openUdid`；AppLog 与 Passport 使用这组真实标识。
+- 新增 `contentIid/contentDid`：内容接口（`td3.a.addCommonParams`）的 URL 继续改写为虚拟安装标识；
+  `security.snssdk.com` 与 `/passport/` 路径排除，保持真实标识。
+- 若 App 数据尚无安装标识（全新清数据首启），不安装 AppLog/RPC ID 覆盖，让 App 自行注册；
+  下次启动读到落盘标识后再对齐。
+- SSAID/serial/MAC/IMEI/Build 的虚拟化保持不变，110 防护层不动。
+
+验证（MuMu Android 15 x86_64，红果 7.4.1.32，示例模块正常版，Pixel 8 虚拟 Build）：
+
+- Guest 手机号登录 `send_code`：HTTP **200**、`success=true`，页面进入“输入你的验证码”；
+  多次复测均能发出，短时间重复触发服务端 **1206 频率限制**（不是 403/非法应用）。
+- 剧场/榜单 `bookmall/tab` 正常加载，**无 110**；内容 URL 使用虚拟 iid/device_id。
+- 修复后连续 3 次 force-stop/relaunch + 剧场：**110=0**；`VT-RPCID` 始终使用虚拟
+  `contentIid/contentDid`，`VT-APPID` 使用真实安装标识。
+- **全新数据路径**：清空 Guest 数据后首启，App 自行注册新 `install_id/device_id`
+  （如 `3506815613275860/3506815613026004`）；重启容器日志
+  `VT-ID aligned to app install ...`，剧场 **110=0**，再次发码 HTTP **200/success**。
+  说明修复不依赖手工修改当前实例的数据。
+- 真实 SM-S9110 Build 与虚拟 Pixel 8 均可发码，说明 Build 不是阻塞。
+- 无效码负向测试：在验证码页输入 `0000` 后，`safe_login_by_mobile` 返回应用层 **1202**
+  （验证码校验失败类），未出现 403/22；说明验证码提交/校验链路也已打通，只差真实短信码。
+  验证码位数随配置变化：旧数据页为 4 位，全新数据页为 **6 位**；全新数据输入 6 位无效码
+  同样返回 1202，无 403/22。测试时以页面格数为准。
+- 解码 `send_code` 的 200 响应只有 `mobile`（掩码）/`mobile_ticket`/`retry_time`，不含验证码；
+  短信码只在手机端，模拟器无法自动完成最后一步。
+- 未完成项：本轮验证到**验证码发送成功 + 校验链路可达**；输入真实验证码后的 token/登录态
+  需用真实手机号完成，登录后的正文/支付等仍需另行验证。
+- 真机侧此前 `22 非法应用` 的测试版本同样使用“虚拟 iid/did + 真实 Cookie”；修复后应使用
+  `app-arm64-v8a-releaseTest.apk` 复测，以区分同一安装标识不一致与独立的服务端合法性校验。
+  真机当前离线，未验证。
+- 诊断期间临时加入的示例模块账号 SDK/HTTP 响应 hook 已回滚；修复仅在容器身份层。
 
 ## 4. 目标应用阻塞项
 
@@ -877,13 +966,20 @@ feed → 剧场 → 搜索页，键盘正常弹出；`adb shell input text hello
 - **签名/完整性/反容器**：字节系风控、Native 反调试、包完整性校验未处理。
 - **前台服务/通知、JobScheduler**：通知已可真实展示与取消；JobScheduler 仍是成功空实现，
   AMS 前台服务语义（oom 提升、5 秒规则）未实现。
-- **Native/ABI**：抖音几乎全 arm64；MuMu（Android 15）上用 houdini 转译可运行官方版，
-  但容器版 36.4.0 在 Splash 后 `io.vt.framework:g0` 原生 SIGSEGV（ExitInfo `SIGNALED status=11`），
-  官方版同机可到隐私页。真实设备 40.7.0 的旧成功记录需在目标版本复测；x86_64 模拟器不能作为结论。
+- **Native/ABI**：抖音几乎全 arm64；MuMu（Android 15）上用 houdini 转译可运行官方版。
+  2026-10-29 清理残留全局代理并重启后，容器版 36.4.0 可进入推荐流、播放并上滑切换，
+  主进程无 SIGSEGV；`:push` 子进程仍因 `TokenObjectProvider.query` 与 `ContentResolver.query`
+  经 VT hook 递归而栈溢出（系统记录 Application Error）。此前“Splash 后原生 SIGSEGV”
+  的结论受代理污染影响，需在干净代理环境复测；真实设备 40.7.0 仍需在目标版本复测，
+  x86_64 模拟器不能作为最终结论。
 
 ### 番茄小说（`com.dragon.read`）/ 番茄免费短剧（`com.phoenix.read`）
 
 - 启动、隐私同意、推荐流、短剧播放、番茄正文阅读均已实测跑通（见 3.6.4）；
+- **2026-10-29 代理污染更正**：MuMu 残留 `127.0.0.1:8080` 全局代理时，官方与 Guest 番茄都会
+  卡启动页/书城空白；清除代理并重启后，Guest 7.1.9.32 书城、详情、Reader 第 1 章与下一章恢复，
+  偶发 `ILLEGAL_ACCESS` 仍存在但被抑制（见 3.6.14）。红果播放 RPC（987654321）与
+  手机号登录（-1005，Bpea 类不可见）仍为独立问题。
 - **MuMu 容器实测（2026-10-26）**：番茄 7.1.9.32 书城/详情/第 1 章正文可读；连续 3 次
   PID stop/relaunch 110=0，第 4 次启动出现 1 次 `bookmall/tab` `ILLEGAL_ACCESS`（Toast 一闪）。
   说明服务端拒绝是触发式/环境相关，不能承诺“永不弹提示”；
@@ -891,7 +987,8 @@ feed → 剧场 → 搜索页，键盘正常弹出；`adb shell input text hello
   下一次启动会被 `当前版本不安全` 拦截；清空 Guest 数据（含 `data_de` 与身份 salt）
   可恢复首会话可用状态；
   清除 cookie 实测**不能**恢复，说明不只是 cookie 层状态；
-- 账号登录与支付链路、长时间稳定性、子进程 Provider/Receiver、DRM/版权视频同样未验证；
+- 红果手机号发码已在 MuMu 修复并通过（HTTP 200/success，见 3.6.15）；完整登录仍需输入
+  短信验证码，登录后的正文/支付、长时间稳定性、子进程 Provider/Receiver、DRM/版权视频仍未验证；
 - 这两款应用大量使用 Tinker/MuteApplication、Lego 启动任务与多进程，版本升级后需重新回归；
   Metasec 采样与开关 ID 属实现细节，应用升级后可能变化，需要重新回归。
 
@@ -999,7 +1096,8 @@ java.lang.ClassCastException: java.lang.Integer cannot be cast to java.lang.Stri
 
 ### 7.5 现状与下一步
 
-- 红果/番茄容器仍 `bookmall`/正文 110；抖音容器仍 MuMu SIGSEGV 硬阻塞。
+- 红果/番茄容器仍 `bookmall`/正文 110；抖音容器的 MuMu SIGSEGV 结论已被 3.6.14 更正
+  （残留代理清理后可进 feed/播放，`:push` 子进程仍栈溢出）。
 - 110 已排除：版本、profile、宿主 UID/包名/dataDir、assertIllegalAccess、STUB 槽位、
   模块开关、Metasec 初始化失败、`getFeatureHash` 路径、`SS_VERSION_NAME` 采集异常。
 - 下一步：TTNet/native 签名与 Metasec 风险上报字段；或外部路径“真机视图 + IO 重定向”；
