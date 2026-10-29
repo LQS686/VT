@@ -23,6 +23,48 @@ class ModuleStore private constructor(context: Context) {
                 instance ?: ModuleStore(context.applicationContext).also { instance = it }
             }
 
+        private data class ModuleMeta(
+            val scope: MutableList<String> = mutableListOf(),
+            val minApi: Int = 0,
+            val targetApi: Int = 0,
+            val libxposed: Boolean = false
+        )
+
+        private fun readModuleMeta(apkPath: String): ModuleMeta {
+            val scope = mutableListOf<String>()
+            var minApi = 0
+            var targetApi = 0
+            var libxposed = false
+            try {
+                ZipFile(apkPath).use { zip ->
+                    libxposed = zip.getEntry("META-INF/xposed/java_init.list") != null
+                    zip.getEntry("META-INF/xposed/module.prop")?.let { entry ->
+                        zip.getInputStream(entry).bufferedReader().useLines { lines ->
+                            lines.forEach { line ->
+                                val text = line.trim()
+                                when {
+                                    text.startsWith("minApiVersion") -> text.substringAfter('=')
+                                        .trim().toIntOrNull()?.let { minApi = it }
+                                    text.startsWith("targetApiVersion") -> text.substringAfter('=')
+                                        .trim().toIntOrNull()?.let { targetApi = it }
+                                }
+                            }
+                        }
+                    }
+                    zip.getEntry("META-INF/xposed/scope.list")?.let { entry ->
+                        zip.getInputStream(entry).bufferedReader().useLines { lines ->
+                            lines.forEach { line ->
+                                val text = line.trim()
+                                if (text.isNotEmpty() && !scope.contains(text)) scope.add(text)
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            return ModuleMeta(scope, minApi, targetApi, libxposed)
+        }
+
         fun hasXposedEntry(apkPath: String?): Boolean {
             if (apkPath.isNullOrBlank()) return false
             return try {
@@ -84,6 +126,7 @@ class ModuleStore private constructor(context: Context) {
             val legacyEntry = hasXposedEntry(ai.sourceDir)
             if (!declared && !legacyEntry) continue
             val description = meta.get("xposeddescription")?.toString().orEmpty()
+            val moduleMeta = readModuleMeta(ai.sourceDir)
             result.add(
                 ModuleRecord(
                     packageName = pkg.packageName,
@@ -94,7 +137,11 @@ class ModuleStore private constructor(context: Context) {
                     versionName = pkg.versionName.orEmpty(),
                     versionCode = pkg.longVersionCode,
                     updatedAt = System.currentTimeMillis(),
-                    origin = "installed"
+                    origin = "installed",
+                    scope = moduleMeta.scope,
+                    minApi = moduleMeta.minApi,
+                    targetApi = moduleMeta.targetApi,
+                    libxposed = moduleMeta.libxposed
                 )
             )
         }

@@ -7,6 +7,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -119,7 +120,12 @@ public final class Hooker {
         }
 
         List<XC_MethodHook> snapshot = new ArrayList<>(callbacks);
-        snapshot.sort(Comparator.comparingInt((XC_MethodHook cb) -> cb.priority).reversed());
+        Collections.sort(snapshot, new Comparator<XC_MethodHook>() {
+            @Override
+            public int compare(XC_MethodHook a, XC_MethodHook b) {
+                return Integer.compare(b.priority, a.priority);
+            }
+        });
 
         int beforeCount = 0;
         for (XC_MethodHook callback : snapshot) {

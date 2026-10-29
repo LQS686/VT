@@ -110,7 +110,11 @@ data class ModuleRecord(
     var versionName: String = "",
     var versionCode: Long = 0L,
     var updatedAt: Long = 0L,
-    var origin: String = "installed"
+    var origin: String = "installed",
+    var scope: MutableList<String> = mutableListOf(),
+    var minApi: Int = 0,
+    var targetApi: Int = 0,
+    var libxposed: Boolean = false
 )
 
 data class InstalledApp(

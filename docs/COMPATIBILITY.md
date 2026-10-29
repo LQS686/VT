@@ -1043,6 +1043,54 @@ MuMu 上番茄与抖音此前的“空白/崩溃”被定位到一个与容器�
 诊断用的 `VT-IME-DIAG`、`VT-WEL-*` 临时探针已全部移除；MuMu 上通过 root + Frida 对官方 App
 做请求 A/B，最终验收在真机（23116PN5BC / Android 16 / arm64，红果 7.4.2.32）。
 
+#### 3.6.18 模块加载兼容性：libxposed 101/102、动态 hookLoadPackage 与模块 UX（2026-10-29）
+
+主流 LSPosed 模块逐步迁移到 `io.github.libxposed` API（101/102）；此前 VT 只支持 legacy
+`de.robv` 接口，`XposedBridge.hookLoadPackage` 只注册不派发，模块资源/外部存储路径也不完整。
+
+实现：
+
+- libxposed API 101/102：内置 API 102 类（`io.github.libxposed.api`）与
+  `LibxposedBridge`：`attachFramework` + `onModuleLoaded/onPackageLoaded/onPackageReady`；
+  HookBuilder（priority/exceptionMode/id）、Hooker 链、HookHandle（unhook/replaceHook）、
+  Invoker/CtorInvoker、remote prefs/files。
+  - 入口选择：`META-INF/xposed/java_init.list` 优先于 `assets/xposed_init`；
+    `module.prop` 的 `minApiVersion > 102` 时跳过并在报告中说明。
+  - R8 keep `io.github.libxposed.**`，避免 API 类被裁剪/改名导致模块 `NoClassDefFoundError`。
+  - proceed 语义：普通方法用 bypass + 反射；继承方法（如 `Activity.onCreate` 在子类实例上）
+    改为“延迟原方法”（回调返回后由框架执行原方法），避免反射虚分派到子类造成生命周期重复
+    （`SavedStateRegistry was already restored`）。
+- Legacy 兼容：
+  - 新增 `android.content.res.XModuleResources`（`createInstance(String, XResources)` 与
+    `(String, Resources)` 两个重载），供模块读取自身 APK 资源；
+  - `XposedBridge.hookLoadPackage` / `hookInitPackageResources` 在模块入口加载后统一派发，
+    支持 YukiHookAPI 一类“动态注册回调”的模块；
+  - 解析 `module.prop` / `scope.list`（scope、minApi、targetApi、libxposed）；
+  - 模块写 `/storage/emulated/0/Android/media|data/<guest>` 重定向到
+    `guest dataDir/external/...`，解决容器宿主 UID 下 scoped storage 的 EPERM
+    （模块日志/配置写入）。
+- UX：
+  - 模块页显示 API 范围、legacy/libxposed、作用域、已启用应用数；
+  - 应用详情显示作用域不匹配提示、每个模块上次加载成功/失败（时间 + 原因）；
+  - 应用卡片显示“N 个模块已加载 / N 个加载失败”；
+  - 模块入口执行抛错时不再误报“已加载”，失败原因写入 `files/vt_module_status.json`。
+
+验证（MuMu Android 15 x86_64，2026-10-29）：
+
+- 红果 7.4.1.32 + `xyz.kejiyu.hongguo` 20260811-1.0.1（libxposed API 102）：
+  `attach` 成功，模块日志显示广告层/片尾广告/VIP 解锁等 Hook `✓`，输出
+  `业务 Hook 安装完成`；红果正常进入首页，无生命周期崩溃；模块日志写入重定向目录。
+- QAuxiliary 1.6.1（libxposed 101）在 sample-app 进程加载成功；BiliRoaming 1.7.0（legacy）
+  `initZygote` 成功；DouyinEnhancer 0.16.2（YukiHookAPI）的 `hookLoadPackage` 回调被派发；
+  抖音 36.4.0 正常启动。
+- 示例模块：legacy 的 `hooked=true` 与 libxposed 的 `libxposed=true` 同时生效。
+- HookFanqie 6.5.5.32 对番茄 7.1.9.32 报 `NoSuchMethodError`（模块与目标版本不匹配），
+  UI 正确显示“上次加载失败”及原因。
+
+限制：`XSharedPreferences` 仍为只读镜像（模块设置需手动镜像到 `files/module_prefs`）；
+资源替换仅字符串级；system_server/系统进程不支持；libxposed 热重载未实现；
+模块功能依赖目标 App 版本与混淆映射，版本不匹配会在 UI 显示失败原因。
+
 ## 4. 目标应用阻塞项
 
 ### 抖音（`com.ss.android.ugc.aweme`）

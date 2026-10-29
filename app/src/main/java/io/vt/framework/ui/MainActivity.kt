@@ -80,6 +80,7 @@ import io.vt.container.data.GuestStore
 import io.vt.container.data.InstalledApp
 import io.vt.container.data.LaunchOutcome
 import io.vt.container.data.ModuleRecord
+import io.vt.container.data.ModuleStatusStore
 import io.vt.container.data.ModuleStore
 import io.vt.container.imports.GuestImporter
 import io.vt.container.imports.ModuleImporter
@@ -250,6 +251,11 @@ private fun VtRoot() {
                 )
                 1 -> ModulesScreen(
                     modules = modules,
+                    enabledCounts = modules.associate { module ->
+                        module.packageName to guests.count {
+                            it.enabledModules.contains(module.packageName)
+                        }
+                    },
                     busy = busyText,
                     onRefresh = {
                         scope.launch {
@@ -474,6 +480,31 @@ private fun AppsScreen(
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (guest.enabledModules.isNotEmpty()) {
+                            val context = LocalContext.current
+                            val statuses = remember(guest.id, guest.enabledModules.size) {
+                                ModuleStatusStore.read(context, guest.sourcePackage)
+                            }
+                            val failures = guest.enabledModules.count {
+                                statuses[it]?.ok == false
+                            }
+                            val loaded = guest.enabledModules.count {
+                                statuses[it]?.ok == true
+                            }
+                            Text(
+                                when {
+                                    failures > 0 -> "$failures 个模块加载失败"
+                                    loaded > 0 -> "$loaded 个模块已加载"
+                                    else -> "尚未启动"
+                                },
+                                fontSize = 12.sp,
+                                color = if (failures > 0) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                }
+                            )
+                        }
                     }
                     Button(onClick = { onLaunch(guest) }) { Text("启动") }
                 }
@@ -507,6 +538,7 @@ private fun GuestIcon(guest: GuestRecord) {
 @Composable
 private fun ModulesScreen(
     modules: List<ModuleRecord>,
+    enabledCounts: Map<String, Int>,
     busy: String?,
     onRefresh: () -> Unit,
     onImport: () -> Unit
@@ -538,6 +570,31 @@ private fun ModulesScreen(
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            val api = if (module.minApi > 0 || module.targetApi > 0) {
+                                "API ${module.minApi}-${module.targetApi}"
+                            } else {
+                                "API -"
+                            }
+                            val kind = if (module.libxposed) "libxposed" else "legacy"
+                            val scopeText = if (module.scope.isEmpty()) {
+                                "作用域未声明"
+                            } else {
+                                "作用域: " + module.scope.take(3).joinToString(", ") +
+                                    if (module.scope.size > 3) " 等${module.scope.size}个" else ""
+                            }
+                            Text(
+                                "$api · $kind · $scopeText",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            val enabled = enabledCounts[module.packageName] ?: 0
+                            if (enabled > 0) {
+                                Text(
+                                    "已启用 $enabled 个应用",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                             if (module.description.isNotBlank()) {
                                 Spacer(Modifier.height(6.dp))
                                 Text(module.description, fontSize = 13.sp)
@@ -600,7 +657,14 @@ private fun SettingsScreen(guestsCount: Int, modulesCount: Int) {
         SettingsRow("Android 版本", "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
         SettingsRow("支持范围", "Android 9–15（minSdk 28；已在 Android 15 验证）")
         SettingsRow("ABI", Build.SUPPORTED_ABIS.joinToString(", "))
-        SettingsRow("Hook 引擎", if (XposedRuntime.isReady()) "LSPlant（源码构建）+ Xposed API 82" else "LSPlant 未初始化")
+        SettingsRow(
+            "Hook 引擎",
+            if (XposedRuntime.isReady()) {
+                "LSPlant + Xposed API 82 + libxposed 101/102"
+            } else {
+                "LSPlant 未初始化"
+            }
+        )
         SettingsRow("已导入应用", guestsCount.toString())
         SettingsRow("已识别模块", modulesCount.toString())
         Spacer(Modifier.height(20.dp))
@@ -614,8 +678,10 @@ private fun SettingsScreen(guestsCount: Int, modulesCount: Int) {
         Spacer(Modifier.height(16.dp))
         Text("已知限制", style = MaterialTheme.typography.titleMedium)
         Spacer(Modifier.height(6.dp))
-        Text("• 模块的 XSharedPreferences 需要手动镜像到 files/module_prefs（当前只读兼容）。")
+        Text("• 模块的 XSharedPreferences 为只读镜像，设置需手动镜像到 files/module_prefs。")
         Text("• 资源替换（IXposedHookInitPackageResources）仅提供字符串级有限支持。")
+        Text("• libxposed 热重载与 system_server/系统进程注入尚未支持。")
+        Text("• 模块写 Android/media|data/<guest> 时会重定向到 guest 数据目录。")
         Text("• 多进程应用的非主进程、ContentProvider/Service 与签名级反容器检测仍在完善。")
         Spacer(Modifier.height(16.dp))
         SettingsRow("日志文件", "App files/logs/xposed.log")
@@ -643,6 +709,10 @@ private fun GuestDetailDialog(
     onStop: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val context = LocalContext.current
+    val loadStatuses = remember(guest.id, modules.size) {
+        ModuleStatusStore.read(context, guest.sourcePackage)
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(guest.label) },
@@ -660,7 +730,11 @@ private fun GuestDetailDialog(
                 if (modules.isEmpty()) {
                     Text("没有可用模块，请先在「模块」页刷新或安装模块。", fontSize = 13.sp)
                 } else {
-                    modules.forEach { module ->
+                    modules.sortedByDescending {
+                        it.scope.isEmpty() || it.scope.contains(guest.sourcePackage)
+                    }.forEach { module ->
+                        val scoped = module.scope.isEmpty() ||
+                            module.scope.contains(guest.sourcePackage)
                         Row(
                             Modifier.fillMaxWidth().padding(vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -668,6 +742,33 @@ private fun GuestDetailDialog(
                             Column(Modifier.weight(1f)) {
                                 Text(module.label, fontSize = 14.sp)
                                 Text(module.packageName, fontSize = 11.sp)
+                                if (!scoped) {
+                                    Text(
+                                        "作用域不含此应用",
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                                loadStatuses[module.packageName]?.let { status ->
+                                    val time = remember(status.time) {
+                                        java.text.SimpleDateFormat(
+                                            "HH:mm", java.util.Locale.getDefault()
+                                        ).format(java.util.Date(status.time))
+                                    }
+                                    Text(
+                                        if (status.ok) {
+                                            "上次加载成功 · $time"
+                                        } else {
+                                            "上次加载失败 · $time: ${status.message.take(80)}"
+                                        },
+                                        fontSize = 10.sp,
+                                        color = if (status.ok) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.error
+                                        }
+                                    )
+                                }
                             }
                             Switch(
                                 checked = guest.enabledModules.contains(module.packageName),

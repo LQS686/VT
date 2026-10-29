@@ -4,6 +4,7 @@ VT 以 **GPL-3.0** 发布。以下组件随源码或二进制一起使用：
 
 | 组件 | 用途 | 许可 | 位置 |
 | --- | --- | --- | --- |
+| libxposed API 101/102 | `io.github.libxposed.api` 兼容层（模块入口与 HookBuilder 接口） | Apache-2.0 | `xposed/src/main/java/io/github/libxposed/` |
 | LSPosed / Xposed API 82 实现 | `de.robv.android.xposed` API、XposedHelpers、回调类 | GPL-3.0 | `xposed/src/main/java/de/robv/android/xposed/` |
 | LSPosed `MemberUtilsX` | 反射工具 | Apache-2.0 | `xposed/src/main/java/org/apache/commons/lang3/reflect/MemberUtilsX.java` |
 | LSPlant（源码） | ART Java 方法 Hook | LGPL-3.0 | `xposed/src/main/cpp/third_party/lsplant/` |

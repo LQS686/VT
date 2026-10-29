@@ -25,6 +25,8 @@ import dalvik.system.PathClassLoader;
 import de.robv.android.xposed.IXposedHookInitPackageResources;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.IXposedHookZygoteInit;
+import io.github.libxposed.api.XposedInterface;
+import io.github.libxposed.api.XposedModule;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.callbacks.XC_InitPackageResources;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
@@ -77,40 +79,77 @@ final class ModuleLoader {
         for (ModuleSpec module : modules) {
             String key = module.packageName + "@" + processName;
             try {
+                int minApi = readMinApiVersion(module.apkPath);
+                if (minApi > XposedInterface.LIB_API) {
+                    String message = "[" + module.label + "] 需要 libxposed API " + minApi
+                            + "，当前支持 " + XposedInterface.LIB_API;
+                    XposedLog.log(message);
+                    ModuleStatus.record(module.packageName, guestPackage, processName,
+                            false, message);
+                    report.add(message);
+                    continue;
+                }
                 List<String> entries = readEntries(module.apkPath);
                 if (entries.isEmpty()) {
                     String message = "[" + module.label + "] 未找到 assets/xposed_init 或 META-INF/xposed/java_init.list";
                     XposedLog.log(message);
+                    ModuleStatus.record(module.packageName, guestPackage, processName,
+                            false, message);
                     report.add(message);
                     continue;
                 }
                 ModuleClassLoader classLoader =
                         new ModuleClassLoader(module.apkPath, XposedRuntime.class.getClassLoader());
                 XposedLog.log("加载模块 " + module.label + " (" + module.packageName + "), entry=" + entries);
+                String failure = null;
                 for (String entry : entries) {
-                    loadEntry(module, entry, classLoader, loadParam, resParam, key);
+                    failure = loadEntry(module, entry, classLoader, loadParam, resParam, key);
+                    if (failure != null) break;
                 }
-                report.add(module.label + " 已加载");
+                if (failure == null) {
+                    report.add(module.label + " 已加载");
+                    ModuleStatus.record(module.packageName, guestPackage, processName,
+                            true, "");
+                } else {
+                    report.add(module.label + " 加载失败: " + failure);
+                    ModuleStatus.record(module.packageName, guestPackage, processName,
+                            false, failure);
+                }
             } catch (Throwable t) {
                 String message = "[" + module.label + "] 加载失败: " + t;
                 XposedLog.log(message);
                 XposedLog.log(t);
+                ModuleStatus.record(module.packageName, guestPackage, processName,
+                        false, String.valueOf(t));
                 report.add(message);
             }
+        }
+        if (!loadParam.packageName.isEmpty()) {
+            XposedLog.log("派发 hookLoadPackage 回调: " + loadParam.packageName
+                    + "@" + loadParam.processName);
+            XposedBridge.dispatchLoadPackage(loadParam);
+            XposedBridge.dispatchInitPackageResources(resParam);
         }
         return report;
     }
 
-    private static void loadEntry(ModuleSpec module, String entry, ClassLoader classLoader,
-                                  XC_LoadPackage.LoadPackageParam loadParam,
-                                  XC_InitPackageResources.InitPackageResourcesParam resParam,
-                                  String key) {
+    private static String loadEntry(ModuleSpec module, String entry, ClassLoader classLoader,
+                                    XC_LoadPackage.LoadPackageParam loadParam,
+                                    XC_InitPackageResources.InitPackageResourcesParam resParam,
+                                    String key) {
         try {
             Class<?> clazz = Class.forName(entry, true, classLoader);
             Object instance = clazz.getDeclaredConstructor().newInstance();
             boolean handled = false;
 
-            if (instance instanceof IXposedHookZygoteInit) {
+            if (instance instanceof XposedModule) {
+                LibxposedBridge.attach((XposedModule) instance, module,
+                        loadParam.processName, loadParam.appInfo, loadParam.classLoader);
+                XposedLog.log("[" + module.label + "] libxposed 回调完成: "
+                        + loadParam.packageName + "@" + loadParam.processName);
+                handled = true;
+            }
+            if (!handled && instance instanceof IXposedHookZygoteInit) {
                 synchronized (LOADED_ZYGOTE) {
                     if (LOADED_ZYGOTE.add(module.packageName + "@" + ProcessHandle.currentProcess())) {
                         IXposedHookZygoteInit.StartupParam startup = newStartupParam();
@@ -122,13 +161,13 @@ final class ModuleLoader {
                 }
                 handled = true;
             }
-            if (instance instanceof IXposedHookLoadPackage) {
+            if (!handled && instance instanceof IXposedHookLoadPackage) {
                 ((IXposedHookLoadPackage) instance).handleLoadPackage(loadParam);
                 XposedLog.log("[" + module.label + "] handleLoadPackage 完成: "
                         + loadParam.packageName + "@" + loadParam.processName);
                 handled = true;
             }
-            if (instance instanceof IXposedHookInitPackageResources) {
+            if (!handled && instance instanceof IXposedHookInitPackageResources) {
                 if (resParam.res == null) {
                     XposedLog.log("[" + module.label + "] 资源替换跳过：无 guest Resources");
                 } else {
@@ -140,10 +179,13 @@ final class ModuleLoader {
             }
             if (!handled) {
                 XposedLog.log("[" + module.label + "] 入口 " + entry + " 未实现任何 Xposed 接口");
+                return "入口未实现 Xposed 接口";
             }
+            return null;
         } catch (Throwable t) {
             XposedLog.log("[" + module.label + "] 入口 " + entry + " 失败: " + t);
             XposedLog.log(t);
+            return String.valueOf(t);
         }
     }
 
@@ -155,12 +197,37 @@ final class ModuleLoader {
     }
 
     private static List<String> readEntries(String apkPath) throws IOException {
-        List<String> entries = new ArrayList<>();
         try (ZipFile zip = new ZipFile(new File(apkPath))) {
-            readEntry(zip, "assets/xposed_init", entries);
-            readEntry(zip, "META-INF/xposed/java_init.list", entries);
+            // LSPosed modules may ship both a legacy and a libxposed entry.
+            // Prefer the libxposed entry when present to avoid double initialization.
+            List<String> modern = new ArrayList<>();
+            readEntry(zip, "META-INF/xposed/java_init.list", modern);
+            if (!modern.isEmpty()) return modern;
+            List<String> legacy = new ArrayList<>();
+            readEntry(zip, "assets/xposed_init", legacy);
+            return legacy;
         }
-        return entries;
+    }
+
+    private static int readMinApiVersion(String apkPath) {
+        try (ZipFile zip = new ZipFile(new File(apkPath))) {
+            ZipEntry prop = zip.getEntry("META-INF/xposed/module.prop");
+            if (prop == null) return 0;
+            try (InputStream input = zip.getInputStream(prop);
+                 BufferedReader reader = new BufferedReader(
+                         new InputStreamReader(input, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    line = line.trim();
+                    if (line.startsWith("minApiVersion")) {
+                        int eq = line.indexOf('=');
+                        if (eq > 0) return Integer.parseInt(line.substring(eq + 1).trim());
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
     }
 
     private static void readEntry(ZipFile zip, String path, List<String> out) throws IOException {
@@ -200,6 +267,7 @@ final class ModuleLoader {
         @Override
         protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
             if (name.startsWith("de.robv.android.xposed.")
+                    || name.startsWith("io.github.libxposed.")
                     || name.startsWith("android.")
                     || name.startsWith("androidx.annotation.")
                     || name.startsWith("java.")

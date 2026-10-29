@@ -20,6 +20,7 @@ public final class XposedRuntime {
         if (context == null && host != null) {
             context = host.getApplicationContext();
             XposedLog.init(new File(context.getFilesDir(), "logs"));
+            ModuleStatus.init(new File(context.getFilesDir(), "vt_module_status.json"));
             prefsMirrorDir = new File(context.getFilesDir(), "module_prefs");
             //noinspection ResultOfMethodCallIgnored
             prefsMirrorDir.mkdirs();
@@ -44,6 +45,10 @@ public final class XposedRuntime {
             return java.util.Collections.singletonList("LSPlant 未初始化，模块已跳过");
         }
         return ModuleLoader.load(modules, guestClassLoader, guestAppInfo, guestResources, processName);
+    }
+
+    static Context getContext() {
+        return context;
     }
 
     static File getPrefsMirrorDir() {

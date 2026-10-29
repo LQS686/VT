@@ -1,0 +1,6 @@
+minApiVersion=101
+targetApiVersion=102
+name=VT Libxposed Sample
+version=1.0
+versionCode=1
+description=Tests libxposed API 102 loading

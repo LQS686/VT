@@ -244,6 +244,10 @@ scripts/             adb/OCR UI 自动化与冒烟场景
   `isaas.ecombdapi.com`/`ecom.snssdk.com` 的 `iid/device_id` 也改成了虚拟值，BFF 返回
   HTTP 200 空体（`NetReqUtil -2002`）。ecom 域名改为与 App 落盘真实安装标识一致后，
   MuMu 与真机商城首页均正常渲染；剧场 `bookmall/tab` 仍用虚拟 ID，无 110。
+  **2026-10-29 模块兼容性增强（3.6.18）**：接入 libxposed API 101/102，修复 R8 裁剪 API 类、
+  动态 `hookLoadPackage` 不派发、`XModuleResources` 缺失、模块外部目录 EPERM、继承方法 proceed
+  重复生命周期等问题；红果 + `xyz.kejiyu.hongguo`（API 102）业务 Hook 全部安装，QAuxiliary、
+  BiliRoaming、DouyinEnhancer 均可加载；模块页新增 API/作用域/加载状态展示。
   **2026-10-29 福利与评论输入法修复（3.6.17）**：福利/金币接口走 `*/luckycat/*`，同样被内容
   ID 分流改成虚拟值，`task/page` 返回空体导致已登录仍显示“登录查看余额”；`/luckycat/`
   改用真实安装标识后福利页恢复。评论区输入框获焦会触发 autofill，Guest 包名与宿主 UID
@@ -274,7 +278,10 @@ scripts/             adb/OCR UI 自动化与冒烟场景
 - **Binder 边角**：JobScheduler 目前是“返回成功的空实现”，通知渠道/`notify`/StorageManager/Environment
   已做宿主重定向；前台服务可以使用真实通知，但没有系统前台服务语义；账户、AlarmManager 精确闹钟等
   仍可能因 Host/Guest 身份差异失败。
-- **模块能力**：资源替换（`IXposedHookInitPackageResources`）仅提供有限的字符串级兼容；`XSharedPreferences` 需要手动镜像；新式 libxposed API 未支持；被 AOT/JIT 内联的方法可能需要 deopt。
+- **模块能力**：legacy Xposed API 82 + 新版 libxposed API 101/102（含 HookBuilder/HookHandle、
+  `onPackageLoaded`、动态 `hookLoadPackage` 派发、`XModuleResources`）；资源替换仍只做字符串级，
+  `XSharedPreferences` 为只读镜像（需手动镜像模块设置）；模块写公共媒体目录会重定向到 guest 数据目录；
+  模块页/应用页会显示 API/作用域/上次加载结果；被 AOT/JIT 内联的方法仍可能需要 deopt。
 - **游戏**：按需求默认隐藏游戏；未做游戏兼容。
 - **发布形态**：`releaseTest` 是 R8 最小化 + **debug 签名 + 导出 DebugControlActivity** 的测试包；正式发布需移除测试入口并换签名。
 

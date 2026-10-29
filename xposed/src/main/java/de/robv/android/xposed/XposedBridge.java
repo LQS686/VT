@@ -131,6 +131,30 @@ public final class XposedBridge {
         sInitPackageResourcesCallbacks.add(callback);
     }
 
+    /** Dispatches callbacks registered through hookLoadPackage() (YukiHookAPI et al). */
+    public static void dispatchLoadPackage(XC_LoadPackage.LoadPackageParam param) {
+        for (XC_LoadPackage callback : sLoadedPackageCallbacks) {
+            try {
+                callback.handleLoadPackage(param);
+            } catch (Throwable t) {
+                log("hookLoadPackage callback failed: " + t);
+                log(t);
+            }
+        }
+    }
+
+    public static void dispatchInitPackageResources(
+            XC_InitPackageResources.InitPackageResourcesParam param) {
+        for (XC_InitPackageResources callback : sInitPackageResourcesCallbacks) {
+            try {
+                callback.handleInitPackageResources(param);
+            } catch (Throwable t) {
+                log("hookInitPackageResources callback failed: " + t);
+                log(t);
+            }
+        }
+    }
+
     public static boolean isMethodHooked(Member method) {
         if (!(method instanceof Executable)) {
             return false;

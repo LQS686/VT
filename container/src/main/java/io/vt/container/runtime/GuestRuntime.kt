@@ -156,6 +156,7 @@ object GuestRuntime {
                 hookClipboardPackage(it, host.packageName)
                 hookImeEditorPackage(it, host.packageName)
                 hookDisableAutofill(it)
+                hookExternalPathRemap(it)
             }
         } catch (t: Throwable) {
             XposedLog.log("GuestSession 初始化失败")
@@ -892,6 +893,63 @@ object GuestRuntime {
      * 会同步等待系统 binder 约 2–5 秒，期间主线程/Ime/视频全部卡住。
      * Guest 内自动填充不可用，直接跳过 View 的 autofill 通知。
      */
+    /**
+     * 模块常把日志/配置写到 guest 包名的公共媒体目录
+     * (/storage/emulated/0/Android/media/<guest>)。容器进程使用宿主 UID，
+     * 直接访问会被 scoped storage 拒绝；将这两个目录映射到 guest 数据目录。
+     */
+    private fun hookExternalPathRemap(current: GuestSession) {
+        val guest = current.record.sourcePackage
+        if (guest.isBlank()) return
+        val mediaRoots = listOf(
+            "/storage/emulated/0/Android/media/$guest",
+            "/sdcard/Android/media/$guest",
+            "/storage/self/primary/Android/media/$guest"
+        )
+        val dataRoots = listOf(
+            "/storage/emulated/0/Android/data/$guest",
+            "/sdcard/Android/data/$guest",
+            "/storage/self/primary/Android/data/$guest"
+        )
+        val mediaTarget = File(current.record.dataDir, "external/media/$guest")
+            .apply { mkdirs() }.absolutePath
+        val dataTarget = File(current.record.dataDir, "external/data/$guest")
+            .apply { mkdirs() }.absolutePath
+        fun remap(path: String?): String? {
+            if (path == null) return null
+            for (root in mediaRoots) {
+                if (path == root || path.startsWith("$root/")) {
+                    return mediaTarget + path.substring(root.length)
+                }
+            }
+            for (root in dataRoots) {
+                if (path == root || path.startsWith("$root/")) {
+                    return dataTarget + path.substring(root.length)
+                }
+            }
+            return null
+        }
+        var hooks = 0
+        for (constructor in File::class.java.declaredConstructors) {
+            val types = constructor.parameterTypes
+            if (types.firstOrNull() != String::class.java) continue
+            hooks += runCatching {
+                XposedBridge.hookMethod(
+                    constructor,
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                            val first = param.args.getOrNull(0) as? String ?: return
+                            val mapped = remap(first) ?: return
+                            param.args[0] = mapped
+                        }
+                    }
+                )
+                1
+            }.getOrDefault(0)
+        }
+        XposedLog.log("VT-STORE external path remap hooks=$hooks guest=$guest")
+    }
+
     private fun hookDisableAutofill(current: GuestSession) {
         if (current.record.sourcePackage != "com.phoenix.read") return
         val viewCls = runCatching { Class.forName("android.view.View") }.getOrNull()
