@@ -155,6 +155,7 @@ object GuestRuntime {
                 hookRpcCommonIds(it)
                 hookClipboardPackage(it, host.packageName)
                 hookImeEditorPackage(it, host.packageName)
+                hookDisableAutofill(it)
                 hookImeFocusReshow(it)
             }
         } catch (t: Throwable) {
@@ -888,9 +889,72 @@ object GuestRuntime {
     }
 
     /**
+     * Guest 包名属于宿主 UID，评论输入框获焦时 AutofillManager.startSessionLocked
+     * 会同步等待系统 binder 约 2–5 秒，期间主线程/Ime/视频全部卡住。
+     * Guest 内自动填充不可用，直接跳过 View 的 autofill 通知。
+     */
+    private fun hookDisableAutofill(current: GuestSession) {
+        if (current.record.sourcePackage != "com.phoenix.read") return
+        val viewCls = runCatching { Class.forName("android.view.View") }.getOrNull()
+        var hooks = 0
+        if (viewCls != null) {
+            hooks += runCatching {
+                XposedBridge.hookAllMethods(
+                    viewCls,
+                    "notifyEnterOrExitForAutoFillIfNeeded",
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                            param.setResult(null)
+                        }
+                    }
+                ).size
+            }.getOrDefault(0)
+        }
+        val afm = runCatching { Class.forName("android.view.autofill.AutofillManager") }
+            .getOrNull()
+        if (afm != null) {
+            for (name in listOf(
+                "notifyViewEntered", "notifyViewEnteredLocked",
+                "notifyViewExited", "notifyViewExitedLocked",
+                "startSessionLocked"
+            )) {
+                hooks += runCatching {
+                    XposedBridge.hookAllMethods(
+                        afm,
+                        name,
+                        object : XC_MethodHook() {
+                            override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                                param.setResult(null)
+                            }
+                        }
+                    ).size
+                }.getOrDefault(0)
+            }
+        }
+        val afmProxy = runCatching {
+            Class.forName("android.view.autofill.IAutoFillManager\$Stub\$Proxy")
+        }.getOrNull()
+        if (afmProxy != null) {
+            hooks += runCatching {
+                XposedBridge.hookAllMethods(
+                    afmProxy,
+                    "startSession",
+                    object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                            param.setResult(-1)
+                        }
+                    }
+                ).size
+            }.getOrDefault(0)
+        }
+        XposedLog.log("VT-AUTOFILL skip hooks=$hooks")
+    }
+
+    /**
      * 评论区等弹层在打开瞬间窗口尚未绘制完成，首次点输入框时 WMS 会把输入焦点
      * 切到无 surface 的底层窗口并隐藏 IME，之后不再自动恢复。
-     * EditText 获焦后在窗口就绪前重发 showSoftInput。
+     * EditText 获焦后在窗口就绪前少量重发 showSoftInput；一旦 IME 已可见立即停止，
+     * 避免重复 relayout 造成卡顿和 adjustPan 累积抬高控件。
      */
     private fun hookImeFocusReshow(current: GuestSession) {
         if (current.record.sourcePackage != "com.phoenix.read") return
@@ -917,14 +981,21 @@ object GuestRuntime {
                             if (!view.isAttachedToWindow || !view.isFocused) {
                                 return@Runnable
                             }
-                            runCatching { imm.showSoftInput(view, 0) }
+                            val imeVisible = runCatching {
+                                view.rootWindowInsets?.isVisible(
+                                    android.view.WindowInsets.Type.ime()
+                                ) == true
+                            }.getOrDefault(false)
+                            if (imeVisible) return@Runnable
+                            val ok = runCatching { imm.showSoftInput(view, 0) }
+                                .getOrDefault(false)
+                            if (logs < 10) {
+                                logs++
+                                XposedLog.log("VT-IME refocus show ok=$ok")
+                            }
                         }
-                        for (delay in longArrayOf(500, 1000, 1600, 2400, 3200, 4200, 5200)) {
+                        for (delay in longArrayOf(1200, 3200, 5500)) {
                             view.postDelayed(show, delay)
-                        }
-                        if (logs < 10) {
-                            logs++
-                            XposedLog.log("VT-IME refocus schedule ${view.javaClass.name}")
                         }
                     }
                 }

@@ -1010,20 +1010,32 @@ MuMu 上番茄与抖音此前的“空白/崩溃”被定位到一个与容器�
 - 验证：`task/page` 返回完整任务数据且 `is_login=true`；真机福利页显示金币收益/现金收益/
   今日待办，不再出现登录提示；剧场与商场仍正常，未新增 110。
 
-**评论区键盘首次点击不弹出**
+**评论区键盘首次点击不弹出 / 卡顿**
 
 - 现象：打开评论区后第一次点输入框，输入框获得焦点且 `mServedInputConnection` 指向
-  `PasteEditText`，但 `mInputShown=false`；切后台再回来键盘才出现。
-- 根因：评论输入面板是同一 Activity 上的第二个窗口（`1080xfill`、`gr=BOTTOM`、
-  `adjust=pan`、`DIM_BEHIND`）。弹层打开瞬间底层窗口尚未完成绘制，点击输入框时 WMS 把
-  “Input focus”切到无 surface 的底层窗口并拒绝聚焦（日志
-  `Focus not requested ... has no surface or is not focusable`），IMMS 随即
-  `onRequestHide`；App 不再重发 show，且与官方同页窗口结构/属性一致，属容器渲染较慢放大的竞态。
-- 修复：在容器侧 Hook `View.onFocusChanged`，EditText（含 `onCheckIsTextEditor`）获焦后，
-  在 0.5–5.2s 内多次重发 `InputMethodManager.showSoftInput`，等窗口就绪后拉起键盘；
-  只在输入框保持焦点且 attached 时执行，不改窗口层级、不强制 toggle。
-- 验证：真机两次独立冷启动→评论区首次点击，`mInputShown=true` 且键盘可见；
-  登录/搜索等普通输入框不受影响。
+  `PasteEditText`，但 `mInputShown=false`；切后台再回来键盘才出现。后续版本虽能弹出，
+  但主线程明显卡顿、视频播放停住、评论控件被抬高。
+- 根因：输入框获焦时 `View.onFocusChanged` 触发 `AutofillManager.startSessionLocked`。
+  Guest 的可见包名是 `com.phoenix.read`，UID 却属于宿主 `io.vt.framework`；系统 autofill
+  的 `assertCallerLocked` 判定组件 UID 不匹配并拒绝会话，客户端在
+  `SyncResultReceiver.waitResult` 同步等待 **5000ms 超时**（MIUI 记录
+  `APP_SCOUT_HANG`），期间主线程、IME 和视频全部冻结。IME 首次 show 被
+  `WM_ABORT_SHOW_IME_POST_LAYOUT` 中止，焦点又被切到无 surface 的底层窗口
+  （`Focus not requested ... has no surface`），所以键盘不出现或延迟数秒。
+- 修复（`GuestRuntime`）：
+  - `hookDisableAutofill`：在 Guest 内跳过 `View.notifyEnterOrExitForAutoFillIfNeeded`
+    以及 `AutofillManager.notifyViewEntered(Locked)/notifyViewExited(Locked)`、
+    `IAutoFillManager$Stub$Proxy.startSession`（返回无效 session），彻底避免这段
+    5 秒同步 binder 等待。注意必须显式调用 `setResult(...)`；Kotlin 的
+    `param.result = ...` 在本项目 Hooker 中只赋字段，不会设置 `returnEarly`。
+  - `hookImeFocusReshow` 保留为兜底：EditText 获焦后仅在 IME 不可见时，
+    于 1.2/3.2/5.5s 重发 `showSoftInput`，可见即跳过。
+- 验证（真机 23116PN5BC / Android 16 / arm64，红果 7.4.2.32）：
+  - 两次独立“打开评论区→首次点输入框”：`mInputShown=true` 分别在 **564ms / 264ms**
+    （官方同机基线 241ms，原实现约 6.7s）。
+  - logcat 不再出现 `AutofillManager ... TimeoutException`、`APP_SCOUT_HANG`；
+    键盘收起后输入栏从 y≈978 回到 y≈2260，评论面板高度正常复位。
+  - 福利页、商城、剧场与登录态均正常；无新增 110。
 
 诊断用的 `VT-IME-DIAG`、`VT-WEL-*` 临时探针已全部移除；MuMu 上通过 root + Frida 对官方 App
 做请求 A/B，最终验收在真机（23116PN5BC / Android 16 / arm64，红果 7.4.2.32）。
