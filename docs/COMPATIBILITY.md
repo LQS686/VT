@@ -1028,13 +1028,16 @@ MuMu 上番茄与抖音此前的“空白/崩溃”被定位到一个与容器�
     `IAutoFillManager$Stub$Proxy.startSession`（返回无效 session），彻底避免这段
     5 秒同步 binder 等待。注意必须显式调用 `setResult(...)`；Kotlin 的
     `param.result = ...` 在本项目 Hooker 中只赋字段，不会设置 `returnEarly`。
-  - `hookImeFocusReshow` 保留为兜底：EditText 获焦后仅在 IME 不可见时，
-    于 1.2/3.2/5.5s 重发 `showSoftInput`，可见即跳过。
+  - 早期用于兜底的 `showSoftInput` 重试已**移除**：autofill 修复后 App 自身能正常拉起
+    键盘；重试会在用户切到表情面板后再次 show IME，导致键盘和表情面板叠层、底部露出
+    透明/空白区域和底层评论输入栏。
 - 验证（真机 23116PN5BC / Android 16 / arm64，红果 7.4.2.32）：
-  - 两次独立“打开评论区→首次点输入框”：`mInputShown=true` 分别在 **564ms / 264ms**
-    （官方同机基线 241ms，原实现约 6.7s）。
-  - logcat 不再出现 `AutofillManager ... TimeoutException`、`APP_SCOUT_HANG`；
-    键盘收起后输入栏从 y≈978 回到 y≈2260，评论面板高度正常复位。
+  - 评论输入框首次点击：`mInputShown=true` 约 **559ms**（官方同机基线 241ms，
+    修复前约 6.7s）。
+  - logcat 不再出现 `AutofillManager ... TimeoutException`、`APP_SCOUT_HANG`。
+  - 键盘收起后输入栏从 y≈978 回到 y≈2260，评论面板高度正常复位。
+  - 切表情面板后等待 6s：`mInputShown=false`，键盘不会重新弹起；表情网格延伸到
+    y≈2345（底部手势条上方），不再露出底层“有趣评论千千万”输入栏或主界面 tab 栏。
   - 福利页、商城、剧场与登录态均正常；无新增 110。
 
 诊断用的 `VT-IME-DIAG`、`VT-WEL-*` 临时探针已全部移除；MuMu 上通过 root + Frida 对官方 App

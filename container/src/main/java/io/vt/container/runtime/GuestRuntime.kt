@@ -156,7 +156,6 @@ object GuestRuntime {
                 hookClipboardPackage(it, host.packageName)
                 hookImeEditorPackage(it, host.packageName)
                 hookDisableAutofill(it)
-                hookImeFocusReshow(it)
             }
         } catch (t: Throwable) {
             XposedLog.log("GuestSession 初始化失败")
@@ -948,60 +947,6 @@ object GuestRuntime {
             }.getOrDefault(0)
         }
         XposedLog.log("VT-AUTOFILL skip hooks=$hooks")
-    }
-
-    /**
-     * 评论区等弹层在打开瞬间窗口尚未绘制完成，首次点输入框时 WMS 会把输入焦点
-     * 切到无 surface 的底层窗口并隐藏 IME，之后不再自动恢复。
-     * EditText 获焦后在窗口就绪前少量重发 showSoftInput；一旦 IME 已可见立即停止，
-     * 避免重复 relayout 造成卡顿和 adjustPan 累积抬高控件。
-     */
-    private fun hookImeFocusReshow(current: GuestSession) {
-        if (current.record.sourcePackage != "com.phoenix.read") return
-        val viewCls = runCatching { Class.forName("android.view.View") }.getOrNull() ?: return
-        val editCls = runCatching { Class.forName("android.widget.EditText") }.getOrNull()
-        var logs = 0
-        val hooks = runCatching {
-            XposedBridge.hookAllMethods(
-                viewCls,
-                "onFocusChanged",
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam<*>) {
-                        val gain = param.args.getOrNull(0) as? Boolean ?: return
-                        if (!gain) return
-                        val view = param.thisObject as? android.view.View ?: return
-                        val isEdit = editCls?.isInstance(view) == true ||
-                            runCatching { view.onCheckIsTextEditor() }.getOrDefault(false)
-                        if (!isEdit) return
-                        val imm = runCatching {
-                            view.context.getSystemService(android.content.Context.INPUT_METHOD_SERVICE)
-                                as? android.view.inputmethod.InputMethodManager
-                        }.getOrNull() ?: return
-                        val show = Runnable {
-                            if (!view.isAttachedToWindow || !view.isFocused) {
-                                return@Runnable
-                            }
-                            val imeVisible = runCatching {
-                                view.rootWindowInsets?.isVisible(
-                                    android.view.WindowInsets.Type.ime()
-                                ) == true
-                            }.getOrDefault(false)
-                            if (imeVisible) return@Runnable
-                            val ok = runCatching { imm.showSoftInput(view, 0) }
-                                .getOrDefault(false)
-                            if (logs < 10) {
-                                logs++
-                                XposedLog.log("VT-IME refocus show ok=$ok")
-                            }
-                        }
-                        for (delay in longArrayOf(1200, 3200, 5500)) {
-                            view.postDelayed(show, delay)
-                        }
-                    }
-                }
-            ).size
-        }.getOrDefault(0)
-        XposedLog.log("VT-IME refocus hooks=$hooks")
     }
 
     /**

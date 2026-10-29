@@ -249,7 +249,9 @@ scripts/             adb/OCR UI 自动化与冒烟场景
   改用真实安装标识后福利页恢复。评论区输入框获焦会触发 autofill，Guest 包名与宿主 UID
   不匹配导致 `AutofillManager.startSessionLocked` 同步阻塞 5 秒，期间 IME/视频/UI 全部冻结；
   Guest 内跳过 autofill 通知与 `IAutoFillManager.startSession` 后，键盘首次点击从约 6.7s
-  降到 0.26–0.56s（官方 0.24s），主线程卡顿与控件抬高消失。
+  降到约 0.56s（官方 0.24s），主线程卡顿与控件抬高消失。早期用于兜底的 showSoftInput
+  重试已移除——它会在切到表情面板后重新拉起键盘，造成表情面板与键盘叠层、底部露出
+  透明区域和底层输入栏。
 
 - **多进程 Guest**：Activity 可路由到第二个进程；跨进程 **Service** 已可通过宿主 StubService 启动/绑定
   （抖音 Push/WsChannel 已实际使用），但跨进程 Provider/Receiver 与 >2 进程槽仍未完成。
