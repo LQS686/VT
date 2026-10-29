@@ -237,11 +237,20 @@ final class LibxposedBridge implements XposedInterface {
         ChainImpl chain = new ChainImpl(slot.executable, param, snapshot, constructor);
         try {
             Object result = chain.proceed();
-            // Inherited methods (e.g. Activity.onCreate on a subclass instance) must not be
-            // re-invoked reflectively: that virtual-dispatches into the override and repeats
-            // lifecycle work. Let the framework run the original after this callback instead.
-            if (!constructor && !chain.deferred) param.setResult(result);
+            // Void methods (Activity lifecycle etc.) must not be re-invoked from inside their
+            // own before-hook: that repeats lifecycle work. Let the framework run the original
+            // after this callback; if the hooker never called proceed, the original is skipped.
+            if (!constructor && (!chain.deferred || !chain.proceedCalled)) {
+                param.setResult(result);
+            }
         } catch (Throwable t) {
+            if (hasUnsatisfiedLinkError(t)) {
+                XposedLog.log("[libxposed] native failure caught, default result: " + t);
+                param.setResult(defaultValue(
+                        param.method instanceof Method
+                                ? ((Method) param.method).getReturnType() : void.class));
+                return;
+            }
             param.setThrowable(t);
         }
     }
@@ -255,6 +264,7 @@ final class LibxposedBridge implements XposedInterface {
         Object[] args;
         int index;
         Object lastResult;
+        boolean proceedCalled;
 
         ChainImpl(Executable executable, XC_MethodHook.MethodHookParam param,
                   List<HookEntry> entries, boolean constructor) {
@@ -262,9 +272,8 @@ final class LibxposedBridge implements XposedInterface {
             this.entries = entries;
             this.constructor = constructor;
             this.thisObject = param.thisObject;
-            this.deferred = !constructor && this.thisObject != null
-                    && executable instanceof Method
-                    && this.thisObject.getClass() != executable.getDeclaringClass();
+            this.deferred = !constructor && executable instanceof Method
+                    && ((Method) executable).getReturnType() == void.class;
             Object[] paramArgs = param.args;
             this.args = paramArgs == null ? new Object[0] : paramArgs.clone();
         }
@@ -311,7 +320,10 @@ final class LibxposedBridge implements XposedInterface {
                 }
             }
             if (deferred) {
-                // Original executes after the hook callback returns to the dispatcher.
+                // Void methods (lifecycle callbacks etc.) must not be re-invoked from inside
+                // their own before-hook; let the framework continue the original call after
+                // this callback. Multiple modules can hook different layers safely.
+                proceedCalled = true;
                 lastResult = null;
                 return null;
             }
@@ -344,9 +356,15 @@ final class LibxposedBridge implements XposedInterface {
                 // Constructor chains run after the original body; the instance is ready.
                 return thisObject;
             }
+            Method method = (Method) executable;
+            if (java.lang.reflect.Modifier.isNative(method.getModifiers())) {
+                // Container backup for native methods has no JNI registration; invoking it
+                // throws UnsatisfiedLinkError. Let the hooker supply its own result.
+                XposedLog.log("[libxposed] native proceed -> default: " + method);
+                return defaultValue(method.getReturnType());
+            }
             io.vt.xposed.Hooker.beginBypass();
             try {
-                Method method = (Method) executable;
                 if (!java.lang.reflect.Modifier.isStatic(method.getModifiers())
                         && thisObject != null
                         && thisObject.getClass() != method.getDeclaringClass()) {
@@ -362,12 +380,41 @@ final class LibxposedBridge implements XposedInterface {
                 return method.invoke(
                         java.lang.reflect.Modifier.isStatic(method.getModifiers())
                                 ? null : thisObject, args);
+            } catch (UnsatisfiedLinkError e) {
+                XposedLog.log("[libxposed] native proceed failed, default: " + method);
+                return defaultValue(method.getReturnType());
             } catch (InvocationTargetException e) {
+                if (hasUnsatisfiedLinkError(e)) {
+                    XposedLog.log("[libxposed] native failure in " + method + ", default");
+                    return defaultValue(method.getReturnType());
+                }
                 throw e.getCause() == null ? e : e.getCause();
             } finally {
                 io.vt.xposed.Hooker.endBypass();
             }
         }
+    }
+
+    private static boolean hasUnsatisfiedLinkError(Throwable t) {
+        Throwable current = t;
+        for (int i = 0; i < 8 && current != null; i++) {
+            if (current instanceof UnsatisfiedLinkError) return true;
+            current = current.getCause();
+        }
+        return false;
+    }
+
+    private static Object defaultValue(Class<?> type) {
+        if (type == void.class) return null;
+        if (type == boolean.class) return false;
+        if (type == char.class) return (char) 0;
+        if (type == byte.class) return (byte) 0;
+        if (type == short.class) return (short) 0;
+        if (type == int.class) return 0;
+        if (type == long.class) return 0L;
+        if (type == float.class) return 0f;
+        if (type == double.class) return 0d;
+        return null;
     }
 
     private static final class HookBuilderImpl implements HookBuilder {

@@ -1086,6 +1086,13 @@ MuMu 上番茄与抖音此前的“空白/崩溃”被定位到一个与容器�
 - 示例模块：legacy 的 `hooked=true` 与 libxposed 的 `libxposed=true` 同时生效。
 - HookFanqie 6.5.5.32 对番茄 7.1.9.32 报 `NoSuchMethodError`（模块与目标版本不匹配），
   UI 正确显示“上次加载失败”及原因。
+- **真机验证（23116PN5BC / Android 16 / arm64，红果 7.4.2.32）**：同时启用 HookVip
+  （libxposed API 101）与 `xyz.kejiyu.hongguo`（API 102）后，两模块均加载，红果综合模块输出
+  `业务 Hook 安装完成`；原生 `PrivilegeManager.isVip/hasNoAdFollAllScene` 的 proceed 返回类型
+  默认值，避免 `UnsatisfiedLinkError` 崩溃；同意隐私协议后首页/剧场正常，模块状态显示加载成功。
+  多模块同时 Hook 生命周期（`ComponentActivity.onCreate`）时，void 方法 proceed 延迟给框架执行，
+  不再出现 `SavedStateRegistry was already restored`。测试后恢复原状态（仅 HookVip），红果正常。
+  注：VT 覆盖安装后红果偶发重新弹出隐私协议，未同意前内容接口会报“网络出错”，属预期。
 
 限制：`XSharedPreferences` 仍为只读镜像（模块设置需手动镜像到 `files/module_prefs`）；
 资源替换仅字符串级；system_server/系统进程不支持；libxposed 热重载未实现；

@@ -247,7 +247,8 @@ scripts/             adb/OCR UI 自动化与冒烟场景
   **2026-10-29 模块兼容性增强（3.6.18）**：接入 libxposed API 101/102，修复 R8 裁剪 API 类、
   动态 `hookLoadPackage` 不派发、`XModuleResources` 缺失、模块外部目录 EPERM、继承方法 proceed
   重复生命周期等问题；红果 + `xyz.kejiyu.hongguo`（API 102）业务 Hook 全部安装，QAuxiliary、
-  BiliRoaming、DouyinEnhancer 均可加载；模块页新增 API/作用域/加载状态展示。
+  BiliRoaming、DouyinEnhancer 均可加载；模块页新增 API/作用域/加载状态展示。真机红果同时启用
+  HookVip（API 101）+ 红果综合模块（API 102）验证通过，原生方法 proceed 使用类型默认值兜底。
   **2026-10-29 福利与评论输入法修复（3.6.17）**：福利/金币接口走 `*/luckycat/*`，同样被内容
   ID 分流改成虚拟值，`task/page` 返回空体导致已登录仍显示“登录查看余额”；`/luckycat/`
   改用真实安装标识后福利页恢复。评论区输入框获焦会触发 autofill，Guest 包名与宿主 UID
