@@ -237,7 +237,8 @@ scripts/             adb/OCR UI 自动化与冒烟场景
   根因是 Guest 把 AppLog iid/did 改成随机虚拟值，而 App Cookie/Passport 仍用真实 install_id，
   导致 403/-1005。修复为 Passport 对齐 App 落盘的真实安装标识，内容接口继续用虚拟 iid/did；
   剧场/榜单无 110。真机 198****7451 已完成短信登录（用户名 54070123、红果号 213447127109），
-  重启后仍保持；feed 无 110，剧场“网络出错”但无 110。MuMu 修复版被用户判定已被检测，
+  重启后仍保持；feed 无 110，剧场 UI 虽显示“网络出错”，容器日志实际是 110
+  （旧版 APK 无内容分流），已装回含 `contentIid/contentDid` 的 arm64 修复版。MuMu 修复版被用户判定已被检测，
   最终验收以真机旧版 + 已对齐安装数据为准；正文/支付链路待验证。
 
 - **多进程 Guest**：Activity 可路由到第二个进程；跨进程 **Service** 已可通过宿主 StubService 启动/绑定
