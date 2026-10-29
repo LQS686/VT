@@ -1279,6 +1279,37 @@ GuestRuntime/GuestSession 中其余 `com.phoenix.read` 专属门（metasec、商
 - 输入法侧视角：编辑器归因显示为宿主包名 `io.vt.framework`（与红果此前行为
   一致），Guest 内功能不受影响。
 
+### 3.6.25 评论表情面板位置对比与 Guest 主题保真（2026-10-29 真机实测）
+
+用户要求对比容器/真机红果评论区表情面板样式。实测（同入口=推荐页卡片评论气泡，
+1080×2400 节点坐标）：
+
+- 面板尺寸两边一致（根 View 高 1327px、全宽）；
+- 真机面板 y1031/989–2358/2316（贴窗口内容底边）；容器 y907–2234，
+  **整体上移且底部露出 124–166px 缝隙**，缝里透出页面级折叠评论栏；
+- 键盘态容器正常（面板贴键盘顶），偏移只发生在 App 自布局表情面板时；
+- 入口依赖：推荐页入口的评论 sheet 对话框继承 Activity/Application 主题，
+  短剧页入口的对话框自带显式主题——此前只在短剧入口对照，误判过基线。
+
+根因（窗口层，已修复）：Guest 的 Application/Activity 实例运行在宿主 stub
+组件里，框架按 stub 清单应用主题（`Theme.VT.Stub`），继承上下文主题的对话框
+窗口因此丢掉主题里的窗口属性（`windowFullscreen` 等 → `LAYOUT_IN_SCREEN`/
+`FULLSCREEN`/`DRAWS_SYSTEM_BAR_BACKGROUNDS`），被导航栏内缩 42px 并连带
+布局上移。VT-DIAG 窗口 flag 探针证实：真机评论 sheet 窗口创建时由
+`PhoneWindow.generateLayout` 从主题应用这些 flags，容器内同一路径缺失。
+
+修复：`GuestRuntime` 在 Guest Application 创建后、`callActivityOnCreate` 之前
+按导入记录补 `setTheme(applicationTheme / activityInfo.theme)`（带资源存在性
+校验与日志）。修复后容器 sheet 窗口的 frame/flags/vsysui/sim 与真机逐项一致
+（`[0,0][1080,2400]` + `LAYOUT_IN_SCREEN FULLSCREEN DRAWS_SYSTEM_BAR_BACKGROUNDS`）。
+该修复对所有 Guest 的"继承上下文主题"对话框通用（窗口属性、对话框样式保真）。
+
+残余差异（未修复，待下一轮）：窗口对齐后 sheet 根 View 仍停在 y907–2234，
+即 App 在窗口内部又按 status(124)+nav(42) 做了 view 级 inset（真机只按
+surfaceInsets 84）。该值来自 App 运行期 inset 读取（decor padding /
+rootWindowInsets 一类），需 decor/LayoutParams 级探针定位；属此前暂缓的
+"评论编辑器底部露出下层栏"同源问题，不影响输入与发送。
+
 验证（23116PN5BC / Android 16 / arm64，releaseTest arm64，2026-10-29）：
 
 - 红果 Guest：注入点 → 3 个业务 Hook 安装 → `VipInfoModel` 构造器 Hook 触发且

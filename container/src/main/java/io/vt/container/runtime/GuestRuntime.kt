@@ -60,6 +60,7 @@ object GuestRuntime {
         hookActivityTaskManagerAttribution()
         hookPerformLaunchActivity()
         hookNewActivity()
+        hookGuestActivityTheme()
         hookActivityAttach()
         hookApplicationLifecycle()
         hookServices()
@@ -1472,6 +1473,46 @@ object GuestRuntime {
         }.onFailure { XposedLog.log("hook Instrumentation.newActivity failed: $it") }
     }
 
+    /**
+     * Guest 的 Application/Activity 实例运行在宿主 stub 组件里，框架按 stub 清单
+     * 应用主题；真机上继承 Activity/Application 主题的 Dialog 窗口拿到的则是
+     * 应用自己清单的主题（含 windowFullscreen 等窗口属性）。主题缺失会让这类
+     * 对话框窗口丢掉 LAYOUT_IN_SCREEN/FULLSCREEN 等 flags、被导航栏内缩，
+     * 表现为评论编辑器/表情面板整体上移、底部露出下层栏。
+     * 在 onCreate 之前按 Guest 记录的主题补一次 setTheme（与真机时序一致）。
+     */
+    private fun hookGuestActivityTheme() {
+        val hook = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                val current = session ?: return
+                val activity = param.args.getOrNull(0) as? Activity ?: return
+                if (activity.javaClass.classLoader !== current.classLoader) return
+                val info = current.activityInfoFor(activity.javaClass.name, resolveAlias = false)
+                val theme = info.theme.takeIf { it != 0 }
+                    ?: current.record.applicationTheme.takeIf { it != 0 }
+                    ?: return
+                applyGuestTheme(activity, theme)
+            }
+        }
+        runCatching {
+            XposedBridge.hookAllMethods(
+                Instrumentation::class.java, "callActivityOnCreate", hook
+            )
+        }.onFailure { XposedLog.log("hook callActivityOnCreate theme failed: $it") }
+    }
+
+    private fun applyGuestTheme(ctx: Context, themeRes: Int) {
+        if (themeRes == 0) return
+        if (runCatching { ctx.resources.getResourceTypeName(themeRes) }.isFailure) return
+        runCatching {
+            ctx.setTheme(themeRes)
+            XposedLog.log(
+                "[VT] guest theme applied: ${ctx.javaClass.name} -> 0x" +
+                    Integer.toHexString(themeRes)
+            )
+        }.onFailure { XposedLog.log("guest setTheme failed: 0x${Integer.toHexString(themeRes)} $it") }
+    }
+
     private fun hookApplicationLifecycle() {
         val newApplicationHook = object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam<*>) {
@@ -1500,6 +1541,7 @@ object GuestRuntime {
                 ) {
                     current.guestApplication = app
                     patchGuestContext(app.baseContext)
+                    applyGuestTheme(app, current.record.applicationTheme)
                     current.loadModulesOnce(app)
                     // Providers are installed before Application.onCreate in real Android.
                     current.installProvidersOnce(app)
