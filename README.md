@@ -244,6 +244,11 @@ scripts/             adb/OCR UI 自动化与冒烟场景
   `isaas.ecombdapi.com`/`ecom.snssdk.com` 的 `iid/device_id` 也改成了虚拟值，BFF 返回
   HTTP 200 空体（`NetReqUtil -2002`）。ecom 域名改为与 App 落盘真实安装标识一致后，
   MuMu 与真机商城首页均正常渲染；剧场 `bookmall/tab` 仍用虚拟 ID，无 110。
+  **2026-10-29 福利与评论输入法修复（3.6.17）**：福利/金币接口走 `*/luckycat/*`，同样被内容
+  ID 分流改成虚拟值，`task/page` 返回空体导致已登录仍显示“登录查看余额”；`/luckycat/`
+  改用真实安装标识后福利页恢复。评论区输入框首次点击时，弹层底层窗口尚未就绪导致 WMS
+  把焦点切到无 surface 窗口并隐藏 IME；改为 EditText 获焦后在窗口就绪前多次重发
+  `showSoftInput`，真机两次冷启动首次点击均正常弹出键盘。
 
 - **多进程 Guest**：Activity 可路由到第二个进程；跨进程 **Service** 已可通过宿主 StubService 启动/绑定
   （抖音 Push/WsChannel 已实际使用），但跨进程 Provider/Receiver 与 >2 进程槽仍未完成。

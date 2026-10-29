@@ -20,7 +20,7 @@
 | 兼容主流 Android 版本 | ⚠️ | minSdk 28；Android 15 x86_64 模拟器与 **Android 16 arm64 真机（HyperOS）** 均有验证；Android 9–14 未逐一实测 |
 | 兼容主流 Xposed 模块 | ⚠️ | 兼容 legacy API 82 的常见反射 Hook；资源替换、新版 libxposed API、模块 prefs 写入不完整 |
 | 真实第三方应用 | ✅（主进程） | NewPipe 0.29.1（主界面/设置/Service/模块注入）；Telegram 13.1.0（引导/手机号/代理设置/原生库/权限） |
-| 兼容主流应用（抖音/番茄等） | ⚠️ 部分 | 抖音 40.7.0：推荐流/视频/模块/跨进程 Service；红果短剧：首会话推荐流+短剧播放；番茄小说：首会话推荐流/书籍详情+**正文可读**（屏蔽 Metasec 反 Hook 采样后，见 3.6.4）。干净对照确认：官方直装同机正常，而 Guest 首请求即可能被服务端 `ILLEGAL_ACCESS`（110）拒绝并弹盗版 Toast（3.6.5）。红果真机 198****7451 登录已通过且重启持久（3.6.15）；商城 ecom 已修复（3.6.16）；MuMu 修复版被检测；支付/长稳未验证 |
+| 兼容主流应用（抖音/番茄等） | ⚠️ 部分 | 抖音 40.7.0：推荐流/视频/模块/跨进程 Service；红果短剧：首会话推荐流+短剧播放；番茄小说：首会话推荐流/书籍详情+**正文可读**（屏蔽 Metasec 反 Hook 采样后，见 3.6.4）。干净对照确认：官方直装同机正常，而 Guest 首请求即可能被服务端 `ILLEGAL_ACCESS`（110）拒绝并弹盗版 Toast（3.6.5）。红果真机 198****7451 登录已通过且重启持久（3.6.15）；商城 ecom 已修复（3.6.16）；福利/金币与评论输入法已修复（3.6.17）；MuMu 修复版被检测；支付/长稳未验证 |
 | 不含游戏 | ✅ | 导入列表过滤 `CATEGORY_GAME` 与系统应用；未做游戏兼容 |
 
 ## 2. 已验证矩阵
@@ -992,6 +992,41 @@ MuMu 上番茄与抖音此前的“空白/崩溃”被定位到一个与容器�
   无需改 OAID、无需伪造签名，也未改 110 防护层。
 - 诊断期间新增的 `SsHttpCall.getResponseWithInterceptorChain` 临时探针已回滚；
   MuMu 上的示例模块已卸载，真机 `enabledModules` 保持为空。
+
+#### 3.6.17 红果福利页与评论区键盘修复（2026-10-29）
+
+**福利页“登录查看余额”**
+
+- 现象：真机已登录（用户名 54070123），入口页显示“登录后现金红包天天领 / 登录查看余额”。
+- 根因：福利/金币接口全部是 `*/luckycat/*`（`i.snssdk.com`、`ib.snssdk.com`、
+  `api.fqnovel.com`、`api5-normal-*.fqnovel.com`、`reading.snssdk.com`、`polaris.zijieapi.com`），
+  被 3.6.15 的内容分流改写为虚拟 `contentIid/contentDid`。其中
+  `luckycat/novel/v2/task/page` 返回 **HTTP 200 空体**（无 `is_login`），页面因此按未登录渲染；
+  `resource_plan`、`new_user_signin/detail` 也被 `NetReqUtil` 判为 `-2002`。
+  真实标识 `2996642190733705/2996642190729609`、虚拟标识
+  `3610531399450255/7046632401562456` 的对比在 `VT-WEL-HTTP` 日志中确认。
+- 修复：`hookRpcCommonIds` 的排除名单加入 `/luckycat/`，福利/金币请求改用 App 落盘的真实
+  安装标识；其余内容接口与 `bookmall/tab` 仍使用虚拟标识。
+- 验证：`task/page` 返回完整任务数据且 `is_login=true`；真机福利页显示金币收益/现金收益/
+  今日待办，不再出现登录提示；剧场与商场仍正常，未新增 110。
+
+**评论区键盘首次点击不弹出**
+
+- 现象：打开评论区后第一次点输入框，输入框获得焦点且 `mServedInputConnection` 指向
+  `PasteEditText`，但 `mInputShown=false`；切后台再回来键盘才出现。
+- 根因：评论输入面板是同一 Activity 上的第二个窗口（`1080xfill`、`gr=BOTTOM`、
+  `adjust=pan`、`DIM_BEHIND`）。弹层打开瞬间底层窗口尚未完成绘制，点击输入框时 WMS 把
+  “Input focus”切到无 surface 的底层窗口并拒绝聚焦（日志
+  `Focus not requested ... has no surface or is not focusable`），IMMS 随即
+  `onRequestHide`；App 不再重发 show，且与官方同页窗口结构/属性一致，属容器渲染较慢放大的竞态。
+- 修复：在容器侧 Hook `View.onFocusChanged`，EditText（含 `onCheckIsTextEditor`）获焦后，
+  在 0.5–5.2s 内多次重发 `InputMethodManager.showSoftInput`，等窗口就绪后拉起键盘；
+  只在输入框保持焦点且 attached 时执行，不改窗口层级、不强制 toggle。
+- 验证：真机两次独立冷启动→评论区首次点击，`mInputShown=true` 且键盘可见；
+  登录/搜索等普通输入框不受影响。
+
+诊断用的 `VT-IME-DIAG`、`VT-WEL-*` 临时探针已全部移除；MuMu 上通过 root + Frida 对官方 App
+做请求 A/B，最终验收在真机（23116PN5BC / Android 16 / arm64，红果 7.4.2.32）。
 
 ## 4. 目标应用阻塞项
 
