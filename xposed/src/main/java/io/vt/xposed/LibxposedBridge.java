@@ -91,7 +91,11 @@ final class LibxposedBridge implements XposedInterface {
 
     @Override
     public String getFrameworkName() {
-        return "VT";
+        // libxposed 语义：框架名用于模块判断宿主能力。VT 按 LSPosed 的
+        // transaction/service 协议实现（ModuleServiceBinder），部分模块
+        // （如 HookVip）按白名单 {LSPosed, Vector} 决定是否安装业务 Hook，
+        // 报真实自名会让这些模块"加载成功但不生效"。
+        return "LSPosed";
     }
 
     @Override
@@ -205,10 +209,14 @@ final class LibxposedBridge implements XposedInterface {
     private static final class HookSlot {
         final Executable executable;
         final List<HookEntry> entries = new CopyOnWriteArrayList<>();
+        final String installer;
+        final java.util.concurrent.atomic.AtomicBoolean invocationLogged =
+                new java.util.concurrent.atomic.AtomicBoolean();
         XC_MethodHook.Unhook unhook;
 
-        HookSlot(Executable executable) {
+        HookSlot(Executable executable, String installer) {
             this.executable = executable;
+            this.installer = installer;
         }
     }
 
@@ -246,6 +254,9 @@ final class LibxposedBridge implements XposedInterface {
                                  boolean constructor) {
         List<HookEntry> snapshot = new ArrayList<>(slot.entries);
         if (snapshot.isEmpty()) return;
+        if (slot.invocationLogged.compareAndSet(false, true)) {
+            XposedLog.log("[libxposed] hook 首次触发: " + slot.installer + " -> " + slot.executable);
+        }
         ChainImpl chain = new ChainImpl(slot.executable, param, snapshot, constructor);
         try {
             Object result = chain.proceed();
@@ -428,9 +439,10 @@ final class LibxposedBridge implements XposedInterface {
             synchronized (LibxposedBridge.class) {
                 HookSlot slot = HOOKS.get(origin);
                 if (slot == null) {
-                    slot = new HookSlot(origin);
+                    slot = new HookSlot(origin, bridge.module.label);
                     HOOKS.put(origin, slot);
                     install(slot);
+                    XposedLog.log("[libxposed] hook 安装: " + bridge.module.label + " -> " + origin);
                 }
                 if (id != null) {
                     for (HookEntry existing : slot.entries) {

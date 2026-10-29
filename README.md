@@ -32,9 +32,11 @@ TaiChi 类工具通常需要 root，或者要在安装前重打包 APK。VT 采�
     Guest 运行，其 `shared_prefs` 自动镜像到宿主 `files/module_prefs/<module>`，目标 Guest 里的模块通过
     `XSharedPreferences` 读取；真机模块 App 与容器内设置互不影响。详见
     [COMPATIBILITY 3.6.19](docs/COMPATIBILITY.md)。
-    注意：自带完整性/反容器自检的模块（如 HookVip）可以“加载成功”，但其 App 可能拒绝在容器内
-    激活并主动退出；这属于模块自身保护，容器不绕过（见 3.6.20）。本项目不依赖 root，
-    此类模块的完整功能请在真机 root + LSPosed 使用。
+    注意：自带激活自检的模块（如 HookVip）对容器视图逐项校验（清单值、安装路径、
+    类加载器形态等），此前因 `appComponentFactory` 与清单不符、框架名不在其白名单
+    而先后"自杀"与"加载不生效"；已按真机/LSPosed 协议修复并真机验证业务 Hook
+    安装生效（见 3.6.21/3.6.22）。本项目不依赖 root，也不主动绕过模块的完整性保护，
+    容器只保证视图与协议语义和真机一致。
 - **Guest 运行时**：
   - Guest `LoadedApk` / `Application` / `Resources` / `DexClassLoader` / `ContextImpl`；
   - `ActivityThread.performLaunchActivity` 意图、ActivityInfo、LoadedApk 替换；

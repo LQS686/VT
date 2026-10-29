@@ -35,7 +35,7 @@ class ModuleServiceBinder(
         }
         when (code) {
             1 -> return replyInt(reply, 102)
-            2 -> return replyString(reply, "VT")
+            2 -> return replyString(reply, "LSPosed")
             3 -> return replyString(reply, "0.1.0")
             4 -> return replyLong(reply, 1L)
             5 -> return replyLong(reply, 2L) // PROP_CAP_REMOTE
@@ -133,10 +133,16 @@ class ModuleServiceBinder(
 
     private fun replyPrefs(reply: Parcel?, group: String): Boolean {
         reply ?: return true
-        val bundle = readPrefs(group)
+        val values = readPrefs(group)
+        // 官方 libxposed service 协议：客户端读 Bundle.getSerializable("map")。
+        // 平铺键值会让模块（HookVip 内置客户端等）永远读到空配置。
+        val map = HashMap<String, Any?>()
+        for (key in values.keySet()) map[key] = values.get(key)
+        val wrapper = Bundle()
+        wrapper.putSerializable("map", map)
         reply.writeNoException()
         reply.writeInt(1)
-        bundle.writeToParcel(reply, 0)
+        wrapper.writeToParcel(reply, 0)
         return true
     }
 

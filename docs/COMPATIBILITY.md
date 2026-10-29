@@ -1146,18 +1146,81 @@ MuMu 上番茄与抖音此前的“空白/崩溃”被定位到一个与容器�
   `updateRemotePreferences`、远程文件等事务；远程偏好写入
   `files/module_prefs/<pkg>/<group>.xml`，同时供目标 Guest 的 `XSharedPreferences` 读取。
   兼容 libxposed service 101/102 与 LSPosed/HookVip 的 transaction 编号差异。
-- **HookVip 剩余阻塞（未解决）**：其 `FixApplication.onCreate` 在容器中仍会调用
-  `Process.killProcess` 自杀，形成启动循环。已逐项核对它读取的
-  `ApplicationInfo.name/className/superclass/appComponentFactory/sourceDir` 与
-  `getPackageArchiveInfo(...).signatures.hashCode()`，结果与真机完全一致
-  （签名哈希 `0x3F3AC320`），说明它检测的是“进程被容器 Hook/虚拟化”这件事本身。
-  临时拦截 `killProcess` 可让它进入主页，但随后在 `Choreographer.getInstance()`
-  崩溃（`System.exit(10)`），不能作为稳定方案；继续绕过等同于对抗其完整性保护，本项目不做。
-- 结论：**HookVip 的模块代码可以在容器中加载，但其 App 界面/激活自检拒绝容器环境。**
-  需要 HookVip 完整功能（如红果 VIP 标识）时，请在真机 root + LSPosed 中使用；
-  容器内请使用不自检的模块（`xyz.kejiyu.hongguo` 已验证）。
-  本项目不引入任何依赖 root 的模块配置导入/激活方案，也不绕过模块完整性保护；
-  因此 HookVip 在容器内仅保持“可加载”，不承诺其业务 Hook 生效。
+
+### 3.6.21 HookVip 激活自检根因修复：appComponentFactory 保真（2026-10-29 真机实测）
+
+3.6.20 把 HookVip `FixApplication.onCreate` 的自杀归因为"检测容器虚拟化本身"，本轮反编译
+HookVip 4.1.7（jadx 全量 + 字符串解密）后推翻了该结论：
+
+- **它读取的期望值是运行时解密的**：`FixApkStr` 持有三个惰性环境标志
+  （能否加载 JEB 类 `com.pnfsoftware.jeb.client.SystemInformation`；类加载器是否
+  `DexClassLoader` 且路径含 `com.wn.app.np`（NP Manager）或 `/data/app/top.hookvip.pro`）。
+  任一命中，所有 `m6237` 字面量改走陷阱解密路径，返回固定 21 字节垃圾，
+  自检必败。真机/容器里三个标志均未命中（Guest 类加载器路径是真机
+  `/data/app/~~<hash>==/<pkg>-<hash>==/base.apk`，不含 `/data/app/top.hookvip.pro`），
+  字符串解密正常，期望值可读。
+- **真正的失败项是 `appComponentFactory`**：HookVip 清单声明
+  `androidx.core.app.CoreComponentFactory`，而容器对所有 Guest 硬编码了 PMS
+  "未声明时" 的默认值 `android.app.AppComponentFactory`，自检比对失败即
+  `m3441`：重启自己 + `Process.killProcess`，形成启动循环。
+  3.6.20 观察到的 `Choreographer.getInstance()` 后 `System.exit(10)` 是
+  AppCenter 崩溃处理器处理半初始化崩溃的下游症状，不是第二道防线。
+
+修复（无 root、纯视图保真）：
+
+- `GuestRecord` 新增 `appComponentFactory`，导入时从真机 PM（安装导入）/清单
+  原始声明（文件导入）采集；
+- `GuestSession.buildApplicationInfo` 按真机 PMS 语义填充：记录值优先，
+  运行期 PM 查询兜底（旧记录免重导入），最后才按 targetSdk>=28 填默认值。
+
+验证（23116PN5BC / Android 16 / arm64，releaseTest arm64，2026-10-29）：
+
+- HookVip Guest `SplashActivity` → `HomeActivity` 一次通过，无重启循环；
+  模块界面完整打开，红果条目显示 ✓，激活自检不再拒绝容器；
+- 红果 Guest（com.phoenix.read 7.4.2.32）内 HookVip 加载正常：
+  `[模块] HookVip 已加载`、LoadInfo 输出、DexFinder bridge 构建成功、
+  native crash handler 安装，无崩溃；
+- HookVip 模块 Guest 与真机模块 App 数据仍互相隔离（3.6.19 行为不变）。
+
+结论修正：HookVip 在容器内**可以激活并加载**，无需绕过其完整性保护；
+此前 3.6.20 "检测容器虚拟化本身" 的判断是误诊（期望值被环境标志破坏的
+假设未成立，实际是容器填充的 appComponentFactory 值与清单不符）。
+
+### 3.6.22 模块"加载成功但不生效"：框架名兼容、远程偏好协议与 Hook 可观测性（2026-10-29 真机实测）
+
+3.6.21 修复激活自检后，用户实测发现 HookVip 在容器内显示激活但红果中未生效——
+模块日志止步于 `DexFinder 构建 bridge`，业务 Hook 一个都没装。继续反编译定位，
+两处通用协议缺口 + 一处观测盲区：
+
+- **框架名白名单**：HookVip 在注入回调里对每个破解/插件条目校验
+  `getFrameworkName()` ∈ {"LSPosed", "Vector"}，不匹配即静默跳过（不装业务 Hook、
+  无任何日志）。VT 原报 `"VT"`，故"已加载"但不生效。这类按框架名开关功能的
+  模块并不少见；VT 的 service/transaction 本就按 LSPosed 协议实现
+  （`ModuleServiceBinder` 编号、`SendBinder` 握手），应一致地宣传 LSPosed 身份。
+  修复：`LibxposedBridge.getFrameworkName()` 与 service transact 2 均返回
+  `"LSPosed"`。
+- **远程偏好读取协议**：官方 libxposed service 客户端（HookVip 内置同款）在
+  `requestRemotePreferences`（transact 21/20）的回复里读
+  `Bundle.getSerializable("map")`（HashMap），VT 原来平铺键值 → 客户端永远拿到
+  空配置。修复：`ModuleServiceBinder.replyPrefs` 按 `map` 包装返回。
+  写入（transact 22，diff Bundle）本就兼容，模块界面的开关此后可持久化。
+- **Hook 可观测性**：此前无法区分"模块没装 Hook"与"装了没触发"。`LibxposedBridge`
+  现在记录每个 libxposed 模块 Hook 的安装（`[libxposed] hook 安装: <模块> -> <方法>`）
+  与每槽位首次触发（`hook 首次触发`），对诊断所有模块通用。纯日志，无行为变化。
+
+验证（23116PN5BC / Android 16 / arm64，releaseTest arm64，2026-10-29）：
+
+- 红果 Guest 内 HookVip 注入点 `MuteApplicationStub.attachBaseContext` Hook 首次触发后，
+  依次安装 3 个业务 Hook：`NsVipImpl.willShowLynxBanner`、`VipInfoModel` 构造器、
+  `ProfileSocialRecordLayout.setUserInfo`，且 `VipInfoModel` 构造器 Hook 在运行中被
+  实际触发（模块改写 VIP 信息）；无 `hooker failed`、无崩溃；
+- 红果推荐流/我的页正常加载，登录态保持，无 110/盗版 Toast——本轮改动
+  （框架名、偏好协议、日志）不触及 Guest 身份与 metasec 对抗，检测修复未回退；
+- 激活显示与真机 LSPosed 侧互不影响：容器内模块配置独立生效（3.6.19 隔离不变）。
+
+限制：`willShowLynxBanner` 等插件型功能（跳过开头/片尾广告、JustTrustMe、
+协议降级等）按条目读远程偏好（默认关闭），需要在容器内模块界面
+红果详情页逐项勾选后重启 Guest 生效；VIP 破解条目本身不依赖偏好，直接安装。
 
 ## 4. 目标应用阻塞项
 

@@ -86,6 +86,9 @@ data class GuestRecord(
     var appProcessName: String? = null,
     var appTaskAffinity: String? = null,
     var appCategory: Int = 0,
+    // 清单声明的 android:appComponentFactory。真机 PMS 原样返回该值（声明为空且
+    // targetSdk>=28 时才填 android.app.AppComponentFactory 默认值），容器不能替应用编造。
+    var appComponentFactory: String? = null,
     var primaryCpuAbi: String? = null,
     var requestedPermissions: MutableList<String> = mutableListOf(),
     var requestedPermissionsFlags: MutableList<Int> = mutableListOf(),

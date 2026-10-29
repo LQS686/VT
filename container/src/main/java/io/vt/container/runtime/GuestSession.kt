@@ -228,9 +228,15 @@ private fun buildApplicationInfo(): ApplicationInfo {
         // 直接 appInfo.name.equals(...) 会因此 NPE，模块初始化失败。
         info.name = appClassName
         info.className = appClassName
-        // 真机 PMS 对 targetSdk>=28 且未声明 AppComponentFactory 的应用会填默认值；
-        // HookVip 等模块会把它当作"是否为真机安装视图"的校验项（null 即杀进程）。
-        info.appComponentFactory = "android.app.AppComponentFactory"
+        // 真机 PMS 语义：appComponentFactory 为清单声明值（HookVip 声明 androidx 工厂），
+        // 只有未声明且 targetSdk>=28 时才填 android.app.AppComponentFactory。
+        // 固定填默认值会让 HookVip 一类校验清单值的自检误判为虚拟环境并自杀。
+        val recordedFactory = record.appComponentFactory
+            ?: runCatching {
+                host.packageManager.getApplicationInfo(record.sourcePackage, 0).appComponentFactory
+            }.getOrNull()
+        info.appComponentFactory = recordedFactory
+            ?: if (record.targetSdk >= Build.VERSION_CODES.P) "android.app.AppComponentFactory" else null
         // 这里是"框架内部视图"：LoadedApk / DexClassLoader / Resources 都要真的能打开这些文件。
         // 优先与 DexClassLoader 实际使用的真机路径保持一致，避免加载路径与 PM 视图矛盾。
         info.sourceDir = runtimeApkFiles.firstOrNull() ?: record.baseApk()

@@ -315,6 +315,8 @@ class GuestImporter(
         record.appProcessName = appInfo.processName
         record.appTaskAffinity = appInfo.taskAffinity
         record.appCategory = appInfo.category
+        // 真机导入时该值已含 PMS 的默认值填充；文件导入时为清单原始声明（可空）。
+        record.appComponentFactory = appInfo.appComponentFactory
         // primaryCpuAbi 是 @hide 字段，公开 SDK 里取不到，只能反射读。
         record.primaryCpuAbi = readHiddenField(appInfo, "primaryCpuAbi") as? String
         record.requestedPermissions = packageInfo.requestedPermissions?.toMutableList()
