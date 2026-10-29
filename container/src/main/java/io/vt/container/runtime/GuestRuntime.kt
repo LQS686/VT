@@ -845,7 +845,9 @@ object GuestRuntime {
      * 换成宿主包名，调用后恢复，不改 App 自身看到的包名。
      */
     private fun hookImeEditorPackage(current: GuestSession, hostPackage: String) {
-        if (current.record.sourcePackage != "com.phoenix.read") return
+        // 所有 Guest 一视同仁：拒绝发生在 system_server（UID↔包名校验），
+        // 与目标应用无关；此前只对红果启用导致抖音登录等输入框键盘唤起失败
+        // （ImeTracker onFailed at PHASE_CLIENT_VIEW_SERVED → 视图永远 not served）。
         val saved = ThreadLocal.withInitial {
             ArrayDeque<Pair<android.view.inputmethod.EditorInfo, String>>()
         }
@@ -1017,7 +1019,8 @@ object GuestRuntime {
     }
 
     private fun hookDisableAutofill(current: GuestSession) {
-        if (current.record.sourcePackage != "com.phoenix.read") return
+        // autofill 会话的同步 binder 等待会让任意 Guest 的输入框主线程卡 2–5 秒，
+        // 且容器内 autofill 本就因 UID↔包名不符不可用；对所有 Guest 跳过通知。
         val viewCls = runCatching { Class.forName("android.view.View") }.getOrNull()
         var hooks = 0
         if (viewCls != null) {

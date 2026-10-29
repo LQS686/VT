@@ -1250,6 +1250,35 @@ HookVip 4.1.7（jadx 全量 + 字符串解密）后推翻了该结论：
 已知取舍：同一构造器上如果还挂有 legacy de.robv 回调，且其 before 钩子排在
 libxposed 链之后，会被 returnEarly 跳过；实测场景未出现此共存。
 
+### 3.6.24 抖音登录键盘唤起修复：IME 归因与 autofill 跳过通用化（2026-10-29 真机实测）
+
+抖音 Guest 登录页手机号输入框键盘唤不起来。日志证据链：
+
+- system 侧反复 `InputMethodManagerService: Rejecting this client as it reported
+  an invalid package name. uid=10585(宿主) package=com.ss.android.ugc.aweme`；
+- Guest 侧随之 `ImeTracker: onFailed at PHASE_CLIENT_VIEW_SERVED` →
+  `showSoftInput() ... is not served` 被永久忽略（视图永远进不了 served 态）。
+
+根因：容器早已实现 `editorInfo.packageName` → 宿主包名的 startInput 归因改写
+（IMMS 按"调用 UID ↔ 包名"校验，Guest 进程跑在宿主 UID 下，报 Guest 包名必被拒），
+但当时为了修红果评论输入法，加了 `sourcePackage != "com.phoenix.read"` 的门——
+**只对红果生效，其余所有 Guest 的输入框都在被 IMMS 拒绝**。autofill 同步
+binder 卡顿的跳过钩子（73424d3）同样被此门挡住。
+
+修复：去掉两处包名门，`hookImeEditorPackage` / `hookDisableAutofill` 对所有
+Guest 生效（[GuestRuntime.kt]）。改动是纯超集：红果行为不变，其他 Guest 新增覆盖。
+GuestRuntime/GuestSession 中其余 `com.phoenix.read` 专属门（metasec、商城/福利
+等业务 shim）是红果专项对抗与业务兼容，有意保留。
+
+验证（23116PN5BC / Android 16 / arm64，releaseTest arm64，2026-10-29）：
+
+- 抖音登录页：手机号输入框聚焦后完整数字键盘弹出（截图验证）；
+  `ImeTracker: io.vt.framework:...: onShown`，新会话中 "Rejecting this client"
+  日志归零；
+- 红果回归：搜索页 QWERTY 键盘正常弹出（截图验证），`onShown` 正常；
+- 输入法侧视角：编辑器归因显示为宿主包名 `io.vt.framework`（与红果此前行为
+  一致），Guest 内功能不受影响。
+
 验证（23116PN5BC / Android 16 / arm64，releaseTest arm64，2026-10-29）：
 
 - 红果 Guest：注入点 → 3 个业务 Hook 安装 → `VipInfoModel` 构造器 Hook 触发且
