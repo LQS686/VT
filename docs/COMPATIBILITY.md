@@ -952,10 +952,15 @@ MuMu 上番茄与抖音此前的“空白/崩溃”被定位到一个与容器�
   登录后 feed 正常；剧场 UI 显示“网络出错”，但容器日志为 `VT-DIAG code=110 raw=200`
   （`bookmall/tab`），**实际是 110，不是普通网络错误**。根因是旧版 APK 没有内容/登录分流，
   内容请求也使用真实 iid/did；已装回含 `contentIid/contentDid` 的 arm64 修复版，
-  feed/详情无 110，剧场 tab 的自动化点击受视频 Surface 影响，需人工点一次确认。
+  feed/详情无 110，用户已确认**剧场恢复正常**。
 - MuMu 上该修复版被用户判定已被检测，MuMu 不作为最终验收；真机旧版 + 已对齐安装数据是
   当前可用组合。真机此前 `22 非法应用` 同样发生在“虚拟 iid/did + 真实 Cookie”版本，
   对齐安装标识后 198****7451 可正常登录，不再按独立阻塞处理。正文/支付/长稳仍需验证。
+- **商城 ecom（2026-10-29，未修复）**：Guest 商城“网络出错”，官方同机商城正常。示例模块日志显示
+  `isaas.ecombdapi.com/api/v2/commerce/bff/homepage` HTTP 200 但 data 为空、`NetReqUtil`
+  解析为 `-2002`；`ecom.snssdk.com/.../negfeedback` 有 data 也返回 `-2002`。ecom URL 不含
+  iid/device_id，内容分流不覆盖；属 ecom SDK 的设备凭证/签名路径，需单独处理，不能简单改成
+  真实 OAID/身份而破坏 110 基线。
 - 诊断期间临时加入的示例模块账号 SDK/HTTP 响应 hook 已回滚；修复仅在容器身份层。
 
 ## 4. 目标应用阻塞项
