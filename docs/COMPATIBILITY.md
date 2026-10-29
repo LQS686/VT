@@ -20,7 +20,7 @@
 | 兼容主流 Android 版本 | ⚠️ | minSdk 28；Android 15 x86_64 模拟器与 **Android 16 arm64 真机（HyperOS）** 均有验证；Android 9–14 未逐一实测 |
 | 兼容主流 Xposed 模块 | ⚠️ | 兼容 legacy API 82 的常见反射 Hook；资源替换、新版 libxposed API、模块 prefs 写入不完整 |
 | 真实第三方应用 | ✅（主进程） | NewPipe 0.29.1（主界面/设置/Service/模块注入）；Telegram 13.1.0（引导/手机号/代理设置/原生库/权限） |
-| 兼容主流应用（抖音/番茄等） | ⚠️ 部分 | 抖音 40.7.0：推荐流/视频/模块/跨进程 Service；红果短剧：首会话推荐流+短剧播放；番茄小说：首会话推荐流/书籍详情+**正文可读**（屏蔽 Metasec 反 Hook 采样后，见 3.6.4）。干净对照确认：官方直装同机正常，而 Guest 首请求即可能被服务端 `ILLEGAL_ACCESS`（110）拒绝并弹盗版 Toast（3.6.5）。红果真机 198****7451 登录已通过且重启持久（3.6.15）；MuMu 修复版被检测；支付/长稳未验证 |
+| 兼容主流应用（抖音/番茄等） | ⚠️ 部分 | 抖音 40.7.0：推荐流/视频/模块/跨进程 Service；红果短剧：首会话推荐流+短剧播放；番茄小说：首会话推荐流/书籍详情+**正文可读**（屏蔽 Metasec 反 Hook 采样后，见 3.6.4）。干净对照确认：官方直装同机正常，而 Guest 首请求即可能被服务端 `ILLEGAL_ACCESS`（110）拒绝并弹盗版 Toast（3.6.5）。红果真机 198****7451 登录已通过且重启持久（3.6.15）；商城 ecom 已修复（3.6.16）；MuMu 修复版被检测；支付/长稳未验证 |
 | 不含游戏 | ✅ | 导入列表过滤 `CATEGORY_GAME` 与系统应用；未做游戏兼容 |
 
 ## 2. 已验证矩阵
@@ -962,6 +962,36 @@ MuMu 上番茄与抖音此前的“空白/崩溃”被定位到一个与容器�
   iid/device_id，内容分流不覆盖；属 ecom SDK 的设备凭证/签名路径，需单独处理，不能简单改成
   真实 OAID/身份而破坏 110 基线。
 - 诊断期间临时加入的示例模块账号 SDK/HTTP 响应 hook 已回滚；修复仅在容器身份层。
+
+#### 3.6.16 红果商城 ecom 修复：电商域名排除内容 ID 改写（2026-10-29）
+
+3.6.15 的“ecom 未修复”结论已被推翻：ecom 请求其实同样经过 `td3.a.addCommonParams`，
+只是内容分流把它们的 URL 也改成了虚拟 `contentIid/contentDid`，服务端返回空体。
+
+- 复现与证据（MuMu Android 15 x86_64，红果 7.4.1.32）：
+  - Guest 商城“网络出错”；`isaas.ecombdapi.com/api/v2/commerce/bff/homepage` HTTP 200，
+    响应体为空，`NetReqUtil` 映射为 `-2002`。
+  - 官方同机同版本冷启动进商城可正常拿到 `bff_data`（`base.StatusCode=0`）；两条请求的
+    query 公共参数一致，唯一差异是 `iid/device_id`：官方用自身真实安装标识
+    （MuMu 官方 `2908680540705513/392997923990811`），Guest 用虚拟
+    `contentIid/contentDid`（虚 `7569953727205825/8858450500693337`）。
+  - `popup/get`、`negfeedback` 等旁路接口即使带虚拟 ID 也有数据，掩盖了主接口的空响应。
+- 修复（`GuestRuntime.hookRpcCommonIds`）：在 Passport/security 排除之外，新增
+  `ecombdapi.com` 与 `ecom.snssdk.com` 两个域名，ecom 请求与 App 落盘的真实
+  `install_id/device_id` 保持一致；内容接口（如 `bookmall/tab`）仍使用虚拟标识。
+- 验证：
+  - MuMu（x86_64 修复包）：商城首页渲染出“我的订单/卡券/国家补贴/我的钱包”、商品卡与直播；
+    `VT-ECOM` 显示 homepage 使用真实 `iid=3506815613275860/did=3506815613026004`，
+    响应体含完整 `bff_data`。剧场/榜单仍用虚拟 ID，**无 110**。
+    诊断模块关闭/卸载后复验结果一致，修复不依赖示例模块。
+  - 真机（23116PN5BC / Android 16 / arm64，红果 7.4.2.32）：覆盖安装后数据与登录态保留，
+    商城首页正常加载，剧场正常。
+  - MuMu 上 ecom 会触发 bdturing 滑块 `[5009][502]`（官方同机同样触发，属模拟器风控），
+    关闭弹窗后商城内容正常；真机未出现该验证。
+- 结论：ecom 空响应是容器 ID 分流范围过宽导致，不是 ecom SDK 凭证/签名链缺失；
+  无需改 OAID、无需伪造签名，也未改 110 防护层。
+- 诊断期间新增的 `SsHttpCall.getResponseWithInterceptorChain` 临时探针已回滚；
+  MuMu 上的示例模块已卸载，真机 `enabledModules` 保持为空。
 
 ## 4. 目标应用阻塞项
 

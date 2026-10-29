@@ -240,6 +240,10 @@ scripts/             adb/OCR UI 自动化与冒烟场景
   重启后仍保持；feed 无 110，剧场 UI 虽显示“网络出错”，容器日志实际是 110
   （旧版 APK 无内容分流），已装回含 `contentIid/contentDid` 的 arm64 修复版。MuMu 修复版被用户判定已被检测，
   最终验收以真机旧版 + 已对齐安装数据为准；正文/支付链路待验证。
+  **2026-10-29 红果商城修复（3.6.16）**：Guest 商城“网络出错”的根因是内容 ID 分流把
+  `isaas.ecombdapi.com`/`ecom.snssdk.com` 的 `iid/device_id` 也改成了虚拟值，BFF 返回
+  HTTP 200 空体（`NetReqUtil -2002`）。ecom 域名改为与 App 落盘真实安装标识一致后，
+  MuMu 与真机商城首页均正常渲染；剧场 `bookmall/tab` 仍用虚拟 ID，无 110。
 
 - **多进程 Guest**：Activity 可路由到第二个进程；跨进程 **Service** 已可通过宿主 StubService 启动/绑定
   （抖音 Push/WsChannel 已实际使用），但跨进程 Provider/Receiver 与 >2 进程槽仍未完成。

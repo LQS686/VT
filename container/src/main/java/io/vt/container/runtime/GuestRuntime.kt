@@ -761,10 +761,12 @@ object GuestRuntime {
                     object : XC_MethodHook() {
                         override fun afterHookedMethod(param: MethodHookParam<*>) {
                             val url = param.result as? String ?: return
-                            // Passport/安全接口必须与 App 内真实安装标识一致，否则 403；
-                            // 内容接口继续使用虚拟安装标识，维持 110 基线。
+                            // Passport/安全/电商接口必须与 App 内真实安装标识一致，否则
+                            // 403 或 BFF 返回空体；内容接口继续使用虚拟安装标识，维持 110 基线。
                             if (url.contains("security.snssdk.com") ||
-                                url.contains("/passport/")
+                                url.contains("/passport/") ||
+                                url.contains("ecombdapi.com") ||
+                                url.contains("ecom.snssdk.com")
                             ) {
                                 return
                             }
