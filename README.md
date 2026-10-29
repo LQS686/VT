@@ -236,7 +236,9 @@ scripts/             adb/OCR UI 自动化与冒烟场景
   **2026-10-29 红果登录修复（3.6.15）**：Guest 手机号发码已通过（HTTP 200、`success=true`）；
   根因是 Guest 把 AppLog iid/did 改成随机虚拟值，而 App Cookie/Passport 仍用真实 install_id，
   导致 403/-1005。修复为 Passport 对齐 App 落盘的真实安装标识，内容接口继续用虚拟 iid/did；
-  剧场/榜单无 110。完整登录仍需用户输入短信验证码，登录后的正文/支付链路待验证。
+  剧场/榜单无 110。真机 198****7451 已完成短信登录（用户名 54070123、红果号 213447127109），
+  重启后仍保持；feed 无 110，剧场“网络出错”但无 110。MuMu 修复版被用户判定已被检测，
+  最终验收以真机旧版 + 已对齐安装数据为准；正文/支付链路待验证。
 
 - **多进程 Guest**：Activity 可路由到第二个进程；跨进程 **Service** 已可通过宿主 StubService 启动/绑定
   （抖音 Push/WsChannel 已实际使用），但跨进程 Provider/Receiver 与 >2 进程槽仍未完成。
