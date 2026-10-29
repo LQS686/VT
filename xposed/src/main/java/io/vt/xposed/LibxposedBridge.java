@@ -239,12 +239,10 @@ final class LibxposedBridge implements XposedInterface {
         XC_MethodHook callback = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
-                if (!constructor) runChain(slot, param, false);
-            }
-
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                if (constructor) runChain(slot, param, true);
+                // 官方 libxposed 语义：Hook 完整替代原方法/构造体，原体只在
+                // chain.proceed() 中执行。链必须在 before 阶段运行，结束后用
+                // returnEarly 阻断 Hooker 中间的原方法调用，避免构造体执行两次。
+                runChain(slot, param, constructor);
             }
         };
         slot.unhook = XposedBridge.hookMethod(slot.executable, callback);
@@ -261,7 +259,15 @@ final class LibxposedBridge implements XposedInterface {
         try {
             Object result = chain.proceed();
             // proceed() 已同步执行原方法（LSPlant backup，非虚派发），框架不能再执行一次。
-            if (!constructor) {
+            if (constructor) {
+                if (!chain.originalInvoked) {
+                    // 未初始化的对象会让 Guest 立即崩溃且难以归因；官方语义下
+                    // 正常模块的构造器 Hooker 必然 proceed，这里只兜底异常写法。
+                    XposedLog.log("[libxposed] ctor 链未调用 proceed，框架兜底执行: " + slot.executable);
+                    chain.invokeOriginalDirect();
+                }
+                param.setResult(null);
+            } else {
                 param.setResult(result);
             }
         } catch (Throwable t) {
@@ -280,6 +286,7 @@ final class LibxposedBridge implements XposedInterface {
         final Executable executable;
         final List<HookEntry> entries;
         final boolean constructor;
+        boolean originalInvoked;
         Object thisObject;
         Object[] args;
         int index;
@@ -361,8 +368,10 @@ final class LibxposedBridge implements XposedInterface {
 
         private Object invokeOriginal() throws Throwable {
             if (constructor) {
-                // Constructor chains run after the original body; the instance is ready.
-                return thisObject;
+                // 官方语义：proceed/proceed(newArgs) 用当前（可能已被 hooker 改写的）
+                // 参数在 receiver 上执行原构造体，返回 receiver。
+                originalInvoked = true;
+                return XposedBridge.invokeOriginalMethod(executable, thisObject, args);
             }
             Method method = (Method) executable;
             if (java.lang.reflect.Modifier.isNative(method.getModifiers())) {
@@ -378,6 +387,10 @@ final class LibxposedBridge implements XposedInterface {
             } catch (InvocationTargetException e) {
                 throw e.getCause() == null ? e : e.getCause();
             }
+        }
+
+        private Object invokeOriginalDirect() throws Throwable {
+            return invokeOriginal();
         }
     }
 

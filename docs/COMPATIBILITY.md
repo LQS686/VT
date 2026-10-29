@@ -1222,6 +1222,43 @@ HookVip 4.1.7（jadx 全量 + 字符串解密）后推翻了该结论：
 协议降级等）按条目读远程偏好（默认关闭），需要在容器内模块界面
 红果详情页逐项勾选后重启 Guest 生效；VIP 破解条目本身不依赖偏好，直接安装。
 
+### 3.6.23 libxposed 构造器 Hook 的 proceed 语义修复（2026-10-29 真机实测）
+
+3.6.22 后用户反馈 VIP 标识仍未出现。Hook 可观测性日志显示三个业务 Hook 已安装、
+`VipInfoModel` 构造器 Hook 也触发了，但改写不落地。对照官方 `Chain` 契约
+（`XposedInterface.java`：原方法/构造体只在 `proceed()/proceed(newArgs)` 中执行，
+`proceed(Object...)` 的注释即"用新参数调用"）后定位到 VT 的实现缺陷：
+
+- 旧实现把构造器链放在 after 阶段（原构造体已用**原始参数**执行过一次），
+  且 `ChainImpl.invokeOriginal()` 对构造器**直接返回 receiver、不执行构造体**
+  ——hooker 通过 `proceed(newArgs)` 传入的改写参数被整体丢弃。
+  HookVip 的 `VipInfoModel(String,String,String,boolean,boolean,int,boolean,VipCommonSubType)`
+  构造器 Hook 正是靠改 boolean 参数把 isVip 置真，于是"Hook 触发了但不生效"。
+- 这是所有 libxposed 模块的通用缺陷，不是 HookVip 特例。
+
+修复（对齐官方语义，方法路径行为不变）：
+
+- 构造器链改在 before 阶段执行，结束后 `setResult`（returnEarly）阻断
+  `Hooker` 中间的原方法调用——构造体全程只执行一次；
+- `invokeOriginal()` 构造器分支改为经 `XposedBridge.invokeOriginalMethod`
+  （LSPlant backup）以**当前（可能已改写的）参数**在 receiver 上执行原构造体；
+- 链结束时若 hooker 从未 proceed，框架兜底执行原构造体并记日志
+  （未初始化对象会让 Guest 无从归因地崩溃）；
+- 异常语义不变：proceed 前 hooker 抛错 → 框架继续链（官方 "continue the chain
+  without the hook"）。
+
+已知取舍：同一构造器上如果还挂有 legacy de.robv 回调，且其 before 钩子排在
+libxposed 链之后，会被 returnEarly 跳过；实测场景未出现此共存。
+
+验证（23116PN5BC / Android 16 / arm64，releaseTest arm64，2026-10-29）：
+
+- 红果 Guest：注入点 → 3 个业务 Hook 安装 → `VipInfoModel` 构造器 Hook 触发且
+  proceed 正常（无"ctor 链未调用 proceed"兜底、无 `hooker failed`、无双跑日志）；
+- 启动即弹"小说关联会员成功"（番茄小说会员与抖音/头条打通）——VIP 状态改写落地
+  的连带表现；"我的"页用户名旁出现橙色 **VIP** 角标（修复前无）；
+- 红果推荐流/历史/我的页正常、登录态保持、无 110/盗版 Toast——检测对抗未回退；
+- 方法型 Hook（`willShowLynxBanner` 等）路径未改，无回归迹象。
+
 ## 4. 目标应用阻塞项
 
 ### 抖音（`com.ss.android.ugc.aweme`）
