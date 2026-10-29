@@ -15,6 +15,7 @@ import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import io.vt.container.data.GuestStore
+import io.vt.container.data.ModuleStore
 import io.vt.container.data.syntheticInstalledSourceDir
 import io.vt.xposed.Hooker
 import java.io.File
@@ -157,6 +158,7 @@ object GuestRuntime {
                 hookImeEditorPackage(it, host.packageName)
                 hookDisableAutofill(it)
                 hookExternalPathRemap(it)
+                hookModulePrefsMirror(it)
             }
         } catch (t: Throwable) {
             XposedLog.log("GuestSession 初始化失败")
@@ -948,6 +950,70 @@ object GuestRuntime {
             }.getOrDefault(0)
         }
         XposedLog.log("VT-STORE external path remap hooks=$hooks guest=$guest")
+    }
+
+    /**
+     * 模块 App 单独作为容器 Guest 运行时，它把自己的设置写进该 Guest 的数据目录；
+     * 而容器内目标应用里的模块代码通过 XSharedPreferences 读宿主
+     * files/module_prefs/<module>/<pref>.xml。这里做单向镜像，让“容器内模块界面”
+     * 的配置只作用于容器，不读写真机模块 App 的数据。
+     */
+    private fun hookModulePrefsMirror(current: GuestSession) {
+        val host = hostApplication ?: return
+        val packageName = current.record.sourcePackage
+        val module = runCatching { ModuleStore.get(host).find(packageName) }.getOrNull() ?: return
+        val mirrorDir = File(host.filesDir, "module_prefs/$packageName").apply { mkdirs() }
+        val sourceDirs = listOfNotNull(
+            File(current.record.dataDir, "shared_prefs").takeIf { it.isDirectory },
+            current.record.deviceProtectedDataDir.takeIf { it.isNotBlank() }
+                ?.let { File(it, "shared_prefs") }?.takeIf { it.isDirectory }
+        )
+        XposedLog.log(
+            "VT-MODPREFS mirror=${mirrorDir.absolutePath} " +
+                "sources=${sourceDirs.joinToString(";") { it.absolutePath }} module=${module.label}"
+        )
+        fun sync() {
+            var copied = 0
+            for (dir in sourceDirs) {
+                val files = dir.listFiles { file -> file.isFile && file.name.endsWith(".xml") }
+                    ?: continue
+                for (file in files) {
+                    runCatching {
+                        val target = File(mirrorDir, file.name)
+                        if (target.isFile && target.lastModified() >= file.lastModified() &&
+                            target.length() == file.length()
+                        ) {
+                            return@runCatching
+                        }
+                        val temp = File(mirrorDir, file.name + ".tmp")
+                        file.copyTo(temp, overwrite = true)
+                        if (!temp.renameTo(target)) {
+                            temp.copyTo(target, overwrite = true)
+                            temp.delete()
+                        }
+                        copied += 1
+                    }.onFailure { XposedLog.log("VT-MODPREFS 复制 ${file.name} 失败: $it") }
+                }
+            }
+            if (copied > 0) {
+                XposedLog.log("VT-MODPREFS 已同步 $copied 个配置到 $packageName")
+            }
+        }
+        sync()
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        val hook = object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam<*>) {
+                val target = param.thisObject ?: return
+                if (target.javaClass.classLoader !== current.classLoader) return
+                sync()
+                // apply() 的落盘是异步的，页面退出后再补一次。
+                handler.postDelayed({ sync() }, 400)
+            }
+        }
+        for (name in listOf("onPause", "onStop", "onDestroy")) {
+            runCatching { XposedBridge.hookAllMethods(Activity::class.java, name, hook) }
+        }
+        XposedLog.log("VT-MODPREFS 生命周期同步已安装: $packageName")
     }
 
     private fun hookDisableAutofill(current: GuestSession) {

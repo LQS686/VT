@@ -52,10 +52,17 @@ class GuestLauncher(
                 it.taskInfo?.baseIntent?.getStringExtra(GuestSession.EXTRA_GUEST_ID) == guest.id
             }
         }.getOrNull() ?: return false
+        val info = runCatching { task.taskInfo }.getOrNull() ?: return false
+        // Guest 内 Activity 全部退出后任务会变成空壳（sz=0）。此时 moveTaskToFront 在
+        // MIUI 上会被后台启动限制静默忽略，调用方却以为恢复成功，界面完全不动。
+        if (info.numActivities <= 0 || info.topActivity == null) {
+            runCatching { task.finishAndRemoveTask() }
+            return false
+        }
         if (guestProcesses(guest).isEmpty()) return false
         return runCatching {
-            manager.moveTaskToFront(task.taskInfo.taskId, 0)
-            XposedLog.log("恢复 Guest 任务: task=${task.taskInfo.taskId} ${guest.label}")
+            manager.moveTaskToFront(info.taskId, 0)
+            XposedLog.log("恢复 Guest 任务: task=${info.taskId} ${guest.label}")
             true
         }.getOrDefault(false)
     }

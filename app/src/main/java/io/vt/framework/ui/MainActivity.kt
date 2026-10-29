@@ -1,5 +1,6 @@
 package io.vt.framework.ui
 
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
@@ -264,7 +265,42 @@ private fun VtRoot() {
                             busyText = null
                         }
                     },
-                    onImport = { moduleFilePicker.launch(arrayOf("application/vnd.android.package-archive", "*/*")) }
+                    onImport = { moduleFilePicker.launch(arrayOf("application/vnd.android.package-archive", "*/*")) },
+                    onOpenModuleInContainer = { module ->
+                        scope.launch {
+                            busyText = "准备容器内界面"
+                            try {
+                                var guest = store.findBySourcePackage(module.packageName)
+                                if (guest == null) {
+                                    guest = importer.importInstalled(module.packageName) { busyText = it }
+                                }
+                                if (guest == null) {
+                                    snackbar.showSnackbar("${module.label} 没有可启动的界面")
+                                } else {
+                                    when (val outcome = launcher.launch(guest)) {
+                                        is LaunchOutcome.Success -> Unit
+                                        is LaunchOutcome.Failure -> snackbar.showSnackbar(outcome.message)
+                                    }
+                                }
+                            } finally {
+                                busyText = null
+                            }
+                        }
+                    },
+                    onOpenModuleOnDevice = { module ->
+                        // Module settings belong to the real installed app, outside the container.
+                        val intent = context.packageManager
+                            .getLaunchIntentForPackage(module.packageName)
+                            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        if (intent == null) {
+                            scope.launch { snackbar.showSnackbar("该模块没有独立界面") }
+                        } else {
+                            runCatching { context.startActivity(intent) }
+                                .onFailure {
+                                    scope.launch { snackbar.showSnackbar("打开失败：${it.message}") }
+                                }
+                        }
+                    }
                 )
                 2 -> LogsScreen()
                 else -> SettingsScreen(
@@ -541,8 +577,11 @@ private fun ModulesScreen(
     enabledCounts: Map<String, Int>,
     busy: String?,
     onRefresh: () -> Unit,
-    onImport: () -> Unit
+    onImport: () -> Unit,
+    onOpenModuleInContainer: (ModuleRecord) -> Unit,
+    onOpenModuleOnDevice: (ModuleRecord) -> Unit
 ) {
+    val context = LocalContext.current
     Column(Modifier.fillMaxSize()) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -598,6 +637,30 @@ private fun ModulesScreen(
                             if (module.description.isNotBlank()) {
                                 Spacer(Modifier.height(6.dp))
                                 Text(module.description, fontSize = 13.sp)
+                            }
+                            val launchIntent = remember(module.packageName) {
+                                runCatching {
+                                    context.packageManager
+                                        .getLaunchIntentForPackage(module.packageName)
+                                }.getOrNull()
+                            }
+                            if (launchIntent != null) {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    TextButton(onClick = { onOpenModuleInContainer(module) }) {
+                                        Text("容器内界面")
+                                    }
+                                    TextButton(onClick = { onOpenModuleOnDevice(module) }) {
+                                        Text("真机界面")
+                                    }
+                                }
+                                Text(
+                                    "容器内界面运行在独立 Guest 中，配置只作用于容器；真机界面与容器互不影响。",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
                     }

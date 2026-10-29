@@ -28,6 +28,10 @@ TaiChi 类工具通常需要 root，或者要在安装前重打包 APK。VT 采�
 - **应用导入**：从已安装应用复制 base + split APK，复制原生库、图标、Activity 表和原始签名；隐藏系统应用和游戏。
 - **应用更新**：按真机版本号检测更新；导入到同一数据目录，保留已启用模块；支持 `autoUpdate` 启动前更新。
 - **Xposed 模块管理**：扫描已安装模块（`xposedmodule` 元数据或 `assets/xposed_init` / `META-INF/xposed/java_init.list`），支持按应用启用/停用、模块 APK 文件导入。
+  - **模块界面双入口**：模块页可分别打开“容器内界面”和“真机界面”。容器内界面把模块 App 作为独立
+    Guest 运行，其 `shared_prefs` 自动镜像到宿主 `files/module_prefs/<module>`，目标 Guest 里的模块通过
+    `XSharedPreferences` 读取；真机模块 App 与容器内设置互不影响。详见
+    [COMPATIBILITY 3.6.19](docs/COMPATIBILITY.md)。
 - **Guest 运行时**：
   - Guest `LoadedApk` / `Application` / `Resources` / `DexClassLoader` / `ContextImpl`；
   - `ActivityThread.performLaunchActivity` 意图、ActivityInfo、LoadedApk 替换；

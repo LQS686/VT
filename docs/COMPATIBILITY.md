@@ -1094,9 +1094,35 @@ MuMu 上番茄与抖音此前的“空白/崩溃”被定位到一个与容器�
   不再出现 `SavedStateRegistry was already restored`。测试后恢复原状态（仅 HookVip），红果正常。
   注：VT 覆盖安装后红果偶发重新弹出隐私协议，未同意前内容接口会报“网络出错”，属预期。
 
-限制：`XSharedPreferences` 仍为只读镜像（模块设置需手动镜像到 `files/module_prefs`）；
+限制：`XSharedPreferences` 仍为只读；容器内模块界面的设置会自动镜像到
+`files/module_prefs`（见 3.6.19），真机模块设置不会自动导入容器；
 资源替换仅字符串级；system_server/系统进程不支持；libxposed 热重载未实现；
 模块功能依赖目标 App 版本与混淆映射，版本不匹配会在 UI 显示失败原因。
+
+### 3.6.19 模块界面双入口与容器内设置隔离（2026-10-29 真机实测）
+
+- 模块页对每个有启动 Activity 的模块提供两个入口：
+  - **容器内界面**：把模块 App 作为独立 Guest 导入并启动（`:g0`/`:g1`），
+    数据在 `files/guests/<module>/data`，与真机模块 App 完全分离；
+  - **真机界面**：`getLaunchIntentForPackage` 启动容器外的真机模块 App。
+- 容器内设置生效链路：模块 Guest 的 `data/shared_prefs/*.xml` 与
+  `data_de/shared_prefs/*.xml` 在会话初始化、`Activity.onPause/onStop/onDestroy`
+  及 400ms 补同步时，单向复制到 `files/module_prefs/<module>/*.xml`；
+  目标 Guest 内的模块通过 `XSharedPreferences` 读取该镜像。
+  只写容器私有镜像，不读写真机模块 App 的数据目录。
+- 空 Guest 任务修正：Guest 内 Activity 全部退出后任务变为 `sz=0`，
+  MIUI 会静默忽略 `moveTaskToFront`，旧逻辑却按“恢复成功”返回，表现为点击无反应。
+  `GuestLauncher` 现在把空任务视为不可恢复并清理，重新启动 stub。
+- 真机验证（23116PN5BC / Android 16 / arm64）：
+  - 运动修改器 2.5.1：容器内界面运行在 `name.caiyao.sporteditor` Guest 进程；
+    `VT-MODPREFS` 首次同步 10 个 XML，修改开关后同步 1 个；
+    容器内开关 ON 时真机模块 App 同一开关保持 OFF，两侧互不影响；
+  - 真机界面启动 `name.caiyao.sporteditor/.MainActivityAlias`（独立任务、独立进程）；
+    首次启动经 MIUI“启动应用”确认，选择“始终允许”后直接打开；
+  - 红果回归：更新后仍以 slot=1 启动并加载 HookVip，推荐流正常。
+- 限制：模块界面里列举的是真机已安装应用（按包名保存的配置对同包名 Guest 仍生效）；
+  仅镜像 `shared_prefs`，模块自建文件/数据库配置不会同步；
+  模块“是否在 Xposed 中启用”的自检在模块 Guest 内仍显示未启用（与真机未勾选时一致）。
 
 ## 4. 目标应用阻塞项
 
@@ -1153,9 +1179,9 @@ MuMu 上番茄与抖音此前的“空白/崩溃”被定位到一个与容器�
 | 静态方法 Hook | ✅机制可用；被内联的调用方需 deopt |
 | 构造方法 Hook | ✅ NewPipe `MainActivity.<init>` 实测命中（模块在 Activity 实例化前加载） |
 | `IXposedHookInitPackageResources` / `XResources` 替换 | ⚠️ 仅字符串级有限实现 |
-| `XSharedPreferences` | ⚠️ 只读镜像；模块私有目录不可读 |
-| 新版 libxposed API（`io.github.libxposed`） | ❌ 未实现 |
-| 模块自身设置 Activity | ❌ 未在容器内运行（可在模块页提示） |
+| `XSharedPreferences` | ✅ 只读；容器内模块界面自动镜像到 `files/module_prefs`（3.6.19） |
+| 新版 libxposed API（`io.github.libxposed`） | ✅ API 101/102（QAuxiliary、hongguo、Dyyds、HookVip；见 3.6.18） |
+| 模块自身设置 Activity | ✅ 容器内独立 Guest / 真机 App 双入口，设置互不影响（3.6.19） |
 | Native Hook / JNI 模块 | ❌ 未提供 API |
 
 ## 6. Android / ABI
