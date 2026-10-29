@@ -33,7 +33,8 @@ TaiChi 类工具通常需要 root，或者要在安装前重打包 APK。VT 采�
     `XSharedPreferences` 读取；真机模块 App 与容器内设置互不影响。详见
     [COMPATIBILITY 3.6.19](docs/COMPATIBILITY.md)。
     注意：自带完整性/反容器自检的模块（如 HookVip）可以“加载成功”，但其 App 可能拒绝在容器内
-    激活并主动退出；这属于模块自身保护，容器不绕过（见 3.6.20）。
+    激活并主动退出；这属于模块自身保护，容器不绕过（见 3.6.20）。本项目不依赖 root，
+    此类模块的完整功能请在真机 root + LSPosed 使用。
 - **Guest 运行时**：
   - Guest `LoadedApk` / `Application` / `Resources` / `DexClassLoader` / `ContextImpl`；
   - `ActivityThread.performLaunchActivity` 意图、ActivityInfo、LoadedApk 替换；
