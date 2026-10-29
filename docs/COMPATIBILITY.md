@@ -1124,6 +1124,40 @@ MuMu 上番茄与抖音此前的“空白/崩溃”被定位到一个与容器�
   仅镜像 `shared_prefs`，模块自建文件/数据库配置不会同步；
   模块“是否在 Xposed 中启用”的自检在模块 Guest 内仍显示未启用（与真机未勾选时一致）。
 
+### 3.6.20 HookVip 自检阻塞与模块加载链路修复（2026-10-29 真机实测）
+
+本轮以 HookVip 4.1.7（libxposed 101）为样本修复模块加载链路：
+
+- **proceed 语义**：libxposed 的 `Chain.proceed()` 改为执行 LSPlant 的 backup
+  原方法（非虚派发），不再把 void 方法延迟给框架。修复 `Application.attachBaseContext`
+  等初始化 Hook 中“proceed 返回后 mBase 仍为 null”的 NPE，同时避免生命周期方法重复执行。
+- **模块 native 库**：模块 APK 的 `.so` 在 HyperOS 上可能没有被安装器解出
+  （`lib/arm64` 为空）。`ModuleLoader` 现在优先用安装目录，否则按 ABI 从 APK 解压到
+  `files/module_native/<pkg>_<size>/`，并作为模块 ClassLoader 的 native 搜索路径；
+  HookVip 的 `libdexkit.so`/`libhookvip-*.so` 已能加载，`DexFinder` 成功构建 bridge。
+- **Guest native 库**：模块 App 作为 Guest 时同样存在空 `lib/arm64`；
+  `GuestSession` 改为“真正含 .so 的目录优先”，回退到导入时解压的副本。
+- **ApplicationInfo 真机视图**：补齐 `PackageItemInfo.name` 与
+  `appComponentFactory`（默认 `android.app.AppComponentFactory`），
+  修复 HookVip `FixApplication.onCreate` 的空指针。
+- **libxposed service 握手**：新增框架侧 `IXposedService` Binder
+  （`ModuleServiceBinder`），在模块 Guest 的 `<pkg>.XposedService` Provider 上调用
+  `SendBinder` 下发，支持 `getScope`、`requestRemotePreferences`、
+  `updateRemotePreferences`、远程文件等事务；远程偏好写入
+  `files/module_prefs/<pkg>/<group>.xml`，同时供目标 Guest 的 `XSharedPreferences` 读取。
+  兼容 libxposed service 101/102 与 LSPosed/HookVip 的 transaction 编号差异。
+- **HookVip 剩余阻塞（未解决）**：其 `FixApplication.onCreate` 在容器中仍会调用
+  `Process.killProcess` 自杀，形成启动循环。已逐项核对它读取的
+  `ApplicationInfo.name/className/superclass/appComponentFactory/sourceDir` 与
+  `getPackageArchiveInfo(...).signatures.hashCode()`，结果与真机完全一致
+  （签名哈希 `0x3F3AC320`），说明它检测的是“进程被容器 Hook/虚拟化”这件事本身。
+  临时拦截 `killProcess` 可让它进入主页，但随后在 `Choreographer.getInstance()`
+  崩溃（`System.exit(10)`），不能作为稳定方案；继续绕过等同于对抗其完整性保护，本项目不做。
+- 结论：**HookVip 的模块代码可以在容器中加载，但其 App 界面/激活自检拒绝容器环境。**
+  需要 HookVip 完整功能（如红果 VIP 标识）时，请在真机 root + LSPosed 中使用；
+  容器内请使用不自检的模块（`xyz.kejiyu.hongguo` 已验证）。
+  若后续提供 root 模块配置导入，仅能补 `plugin_settings`，不改变上述自检结论。
+
 ## 4. 目标应用阻塞项
 
 ### 抖音（`com.ss.android.ugc.aweme`）

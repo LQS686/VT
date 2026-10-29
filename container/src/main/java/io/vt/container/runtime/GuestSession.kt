@@ -115,9 +115,7 @@ class GuestSession(
         } else {
             record.apkFiles
         }
-        runtimeNativeLibDir = record.installedNativeLibDir
-            ?.takeIf { it.isNotBlank() && File(it).isDirectory && File(it).canRead() }
-            ?: record.nativeLibDir
+        runtimeNativeLibDir = chooseNativeLibDir(record.nativeLibDir)
 
         classLoader = DexClassLoader(
             runtimeApkFiles.joinToString(File.pathSeparator),
@@ -135,6 +133,25 @@ class GuestSession(
             "GuestSession ready: ${record.sourcePackage} v${record.versionName}, slot=$slot, " +
                 "dex=${runtimeApkFiles.size}, lib=$runtimeNativeLibDir, data=${record.dataDir}"
         )
+    }
+
+    private fun chooseNativeLibDir(extracted: String?): String? {
+        val installed = record.installedNativeLibDir
+            ?.takeIf { it.isNotBlank() && File(it).isDirectory && File(it).canRead() }
+        // HyperOS 上不少 App 的 APK 内 lib 是压缩的，安装目录 lib/arm64 为空；
+        // 直接采用该目录会让 System.loadLibrary 失败。优先选真正含 .so 的目录。
+        if (installed != null && containsSo(installed)) return installed
+        if (!extracted.isNullOrBlank() && containsSo(extracted)) {
+            XposedLog.log("native lib 使用容器解压目录: $extracted (installed=$installed)")
+            return extracted
+        }
+        return installed ?: extracted
+    }
+
+    private fun containsSo(path: String): Boolean {
+        val dir = File(path)
+        if (!dir.isDirectory) return false
+        return dir.listFiles()?.any { it.isFile && it.name.endsWith(".so") } == true
     }
 
     private fun buildResources(): Resources {
@@ -205,7 +222,15 @@ class GuestSession(
 private fun buildApplicationInfo(): ApplicationInfo {
         val info = ApplicationInfo()
         info.packageName = record.sourcePackage
-        info.className = record.appClass?.takeIf { it.isNotBlank() } ?: "android.app.Application"
+        val appClassName = record.appClass?.takeIf { it.isNotBlank() } ?: "android.app.Application"
+        // 真机 PMS 里 PackageItemInfo.name 与 className 都指向 Application 类名。
+        // 只填 className 会让 appInfo.name 为 null；HookVip 的 FixApplication
+        // 直接 appInfo.name.equals(...) 会因此 NPE，模块初始化失败。
+        info.name = appClassName
+        info.className = appClassName
+        // 真机 PMS 对 targetSdk>=28 且未声明 AppComponentFactory 的应用会填默认值；
+        // HookVip 等模块会把它当作"是否为真机安装视图"的校验项（null 即杀进程）。
+        info.appComponentFactory = "android.app.AppComponentFactory"
         // 这里是"框架内部视图"：LoadedApk / DexClassLoader / Resources 都要真的能打开这些文件。
         // 优先与 DexClassLoader 实际使用的真机路径保持一致，避免加载路径与 PM 视图矛盾。
         info.sourceDir = runtimeApkFiles.firstOrNull() ?: record.baseApk()
@@ -712,6 +737,26 @@ private fun buildApplicationInfo(): ApplicationInfo {
                 XposedLog.log(t)
             }
         }
+        deliverXposedService()
+    }
+
+    /**
+     * 向模块 App 的 <pkg>.XposedService Provider 下发框架侧 IXposedService binder。
+     * 这是 libxposed 的激活握手：没有它，HookVip 等模块会显示“未激活”。
+     */
+    private fun deliverXposedService() {
+        val module = runCatching { ModuleStore.get(host).find(record.sourcePackage) }.getOrNull()
+            ?: return
+        val provider = guestProviders["${record.sourcePackage}.XposedService"] ?: return
+        val prefsDir = File(host.filesDir, "module_prefs/${record.sourcePackage}").apply { mkdirs() }
+        val scope = module.scope.takeIf { it.isNotEmpty() } ?: listOf(record.sourcePackage)
+        val binder = ModuleServiceBinder(record.sourcePackage, scope, prefsDir)
+        val extras = Bundle().apply { putBinder("binder", binder) }
+        val result = runCatching { provider.call("SendBinder", null, extras) }
+        XposedLog.log(
+            "VT-XPOSE SendBinder -> ${record.sourcePackage} ok=${result.isSuccess} " +
+                "reply=${result.getOrNull()}"
+        )
     }
 
     /**

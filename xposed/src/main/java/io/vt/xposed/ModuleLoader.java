@@ -6,6 +6,7 @@ import android.content.res.XResources;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -35,8 +36,14 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 final class ModuleLoader {
     private static final Set<String> LOADED_ZYGOTE = new HashSet<>();
     private static final Set<String> LOADED_PACKAGES = new HashSet<>();
+    private static final java.util.Map<String, String> NATIVE_LIB_DIRS =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     private ModuleLoader() {
+    }
+
+    static String nativeLibDirFor(String packageName) {
+        return NATIVE_LIB_DIRS.get(packageName);
     }
 
     static List<String> load(List<ModuleSpec> modules, ClassLoader guestClassLoader,
@@ -99,7 +106,8 @@ final class ModuleLoader {
                     continue;
                 }
                 ModuleClassLoader classLoader =
-                        new ModuleClassLoader(module.apkPath, XposedRuntime.class.getClassLoader());
+                        new ModuleClassLoader(module.apkPath, resolveNativeLibDir(module),
+                                XposedRuntime.class.getClassLoader());
                 XposedLog.log("加载模块 " + module.label + " (" + module.packageName + "), entry=" + entries);
                 String failure = null;
                 for (String entry : entries) {
@@ -258,10 +266,112 @@ final class ModuleLoader {
         }
     }
 
+    /**
+     * 模块 APK 的 native 库不一定被安装器解出（extractNativeLibs=false 时 lib 目录为空），
+     * 而 libxposed 模块可能在自己的类里 System.loadLibrary。优先用已安装目录，
+     * 否则从 APK 解压到宿主私有目录并交给模块 ClassLoader。
+     */
+    private static String resolveNativeLibDir(ModuleSpec module) {
+        String installed = null;
+        try {
+            android.content.Context ctx = XposedRuntime.getContext();
+            if (ctx != null) {
+                ApplicationInfo info = ctx.getPackageManager()
+                        .getApplicationInfo(module.packageName, 0);
+                String dir = info == null ? null : info.nativeLibraryDir;
+                if (dir != null && containsNativeLib(dir)) {
+                    NATIVE_LIB_DIRS.put(module.packageName, dir);
+                    return dir;
+                }
+                installed = dir;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            android.content.Context ctx = XposedRuntime.getContext();
+            if (ctx == null) return installed;
+            File apk = new File(module.apkPath);
+            File dir = new File(new File(ctx.getFilesDir(), "module_native"),
+                    module.packageName + "_" + apk.length());
+            String abi = null;
+            java.util.List<String> libNames = new ArrayList<>();
+            try (ZipFile zip = new ZipFile(module.apkPath)) {
+                java.util.List<String> abis = new ArrayList<>();
+                java.util.Enumeration<? extends ZipEntry> entries = zip.entries();
+                while (entries.hasMoreElements()) {
+                    ZipEntry entry = entries.nextElement();
+                    String name = entry.getName();
+                    if (!name.startsWith("lib/") || !name.endsWith(".so")) continue;
+                    String[] parts = name.split("/");
+                    if (parts.length != 3) continue;
+                    if (!abis.contains(parts[1])) abis.add(parts[1]);
+                }
+                for (String supported : android.os.Build.SUPPORTED_ABIS) {
+                    if (abis.contains(supported)) {
+                        abi = supported;
+                        break;
+                    }
+                }
+                if (abi == null && !abis.isEmpty()) abi = abis.get(0);
+                if (abi == null) return installed;
+                String prefix = "lib/" + abi + "/";
+                entries = zip.entries();
+                while (entries.hasMoreElements()) {
+                    ZipEntry entry = entries.nextElement();
+                    String name = entry.getName();
+                    if (!name.startsWith(prefix) || !name.endsWith(".so")) continue;
+                    String fileName = name.substring(prefix.length());
+                    if (fileName.contains("/")) continue;
+                    libNames.add(fileName);
+                }
+                if (libNames.isEmpty()) return installed;
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                for (String fileName : libNames) {
+                    File target = new File(dir, fileName);
+                    if (target.isFile() && target.length() > 0) continue;
+                    ZipEntry entry = zip.getEntry(prefix + fileName);
+                    if (entry == null) continue;
+                    File temp = new File(dir, fileName + ".tmp");
+                    try (InputStream input = zip.getInputStream(entry);
+                         FileOutputStream output = new FileOutputStream(temp)) {
+                        byte[] buffer = new byte[8192];
+                        int read;
+                        while ((read = input.read(buffer)) != -1) {
+                            output.write(buffer, 0, read);
+                        }
+                    }
+                    if (!temp.renameTo(target)) {
+                        //noinspection ResultOfMethodCallIgnored
+                        target.delete();
+                        //noinspection ResultOfMethodCallIgnored
+                        temp.renameTo(target);
+                    }
+                }
+            }
+            XposedLog.log("模块 native 库: " + module.packageName + " abi=" + abi
+                    + " libs=" + libNames + " dir=" + dir.getAbsolutePath());
+            NATIVE_LIB_DIRS.put(module.packageName, dir.getAbsolutePath());
+            return dir.getAbsolutePath();
+        } catch (Throwable t) {
+            XposedLog.log("模块 native 库解压失败 " + module.packageName + ": " + t);
+            return installed;
+        }
+    }
+
+    private static boolean containsNativeLib(String dir) {
+        File[] files = new File(dir).listFiles();
+        if (files == null) return false;
+        for (File file : files) {
+            if (file.isFile() && file.getName().endsWith(".so")) return true;
+        }
+        return false;
+    }
+
     /** Child-first for module classes, parent-first for the Xposed API and platform classes. */
     static final class ModuleClassLoader extends PathClassLoader {
-        ModuleClassLoader(String apkPath, ClassLoader parent) {
-            super(apkPath, parent);
+        ModuleClassLoader(String apkPath, String nativeLibDir, ClassLoader parent) {
+            super(apkPath, nativeLibDir, parent);
         }
 
         @Override

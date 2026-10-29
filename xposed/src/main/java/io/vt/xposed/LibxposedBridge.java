@@ -72,7 +72,13 @@ final class LibxposedBridge implements XposedInterface {
             if (ctx != null) {
                 ApplicationInfo info = ctx.getPackageManager()
                         .getApplicationInfo(module.packageName, 0);
-                if (info != null) return info;
+                if (info != null) {
+                    String libDir = ModuleLoader.nativeLibDirFor(module.packageName);
+                    if (libDir == null) return info;
+                    ApplicationInfo copy = new ApplicationInfo(info);
+                    copy.nativeLibraryDir = libDir;
+                    return copy;
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -158,7 +164,13 @@ final class LibxposedBridge implements XposedInterface {
 
     @Override
     public SharedPreferences getRemotePreferences(String group) {
-        return new XSharedPreferences(module.packageName, group);
+        XSharedPreferences prefs = new XSharedPreferences(module.packageName, group);
+        File file = prefs.getFile();
+        XposedLog.log("[libxposed] remote prefs " + module.packageName + "/" + group
+                + " file=" + (file == null ? "null" : file.getAbsolutePath())
+                + " exists=" + (file != null && file.isFile())
+                + " size=" + (file != null && file.isFile() ? file.length() : -1));
+        return prefs;
     }
 
     @Override
@@ -237,10 +249,8 @@ final class LibxposedBridge implements XposedInterface {
         ChainImpl chain = new ChainImpl(slot.executable, param, snapshot, constructor);
         try {
             Object result = chain.proceed();
-            // Void methods (Activity lifecycle etc.) must not be re-invoked from inside their
-            // own before-hook: that repeats lifecycle work. Let the framework run the original
-            // after this callback; if the hooker never called proceed, the original is skipped.
-            if (!constructor && (!chain.deferred || !chain.proceedCalled)) {
+            // proceed() 已同步执行原方法（LSPlant backup，非虚派发），框架不能再执行一次。
+            if (!constructor) {
                 param.setResult(result);
             }
         } catch (Throwable t) {
@@ -259,12 +269,10 @@ final class LibxposedBridge implements XposedInterface {
         final Executable executable;
         final List<HookEntry> entries;
         final boolean constructor;
-        final boolean deferred;
         Object thisObject;
         Object[] args;
         int index;
         Object lastResult;
-        boolean proceedCalled;
 
         ChainImpl(Executable executable, XC_MethodHook.MethodHookParam param,
                   List<HookEntry> entries, boolean constructor) {
@@ -272,8 +280,6 @@ final class LibxposedBridge implements XposedInterface {
             this.entries = entries;
             this.constructor = constructor;
             this.thisObject = param.thisObject;
-            this.deferred = !constructor && executable instanceof Method
-                    && ((Method) executable).getReturnType() == void.class;
             Object[] paramArgs = param.args;
             this.args = paramArgs == null ? new Object[0] : paramArgs.clone();
         }
@@ -319,19 +325,10 @@ final class LibxposedBridge implements XposedInterface {
                     return proceed();
                 }
             }
-            if (deferred) {
-                // Void methods (lifecycle callbacks etc.) must not be re-invoked from inside
-                // their own before-hook; let the framework continue the original call after
-                // this callback. Multiple modules can hook different layers safely.
-                proceedCalled = true;
-                lastResult = null;
-                return null;
-            }
             Object result = invokeOriginal();
             lastResult = result;
             return result;
         }
-
         @Override
         public Object proceed(Object[] newArgs) throws Throwable {
             if (newArgs != null) args = newArgs.clone();
@@ -363,34 +360,12 @@ final class LibxposedBridge implements XposedInterface {
                 XposedLog.log("[libxposed] native proceed -> default: " + method);
                 return defaultValue(method.getReturnType());
             }
-            io.vt.xposed.Hooker.beginBypass();
             try {
-                if (!java.lang.reflect.Modifier.isStatic(method.getModifiers())
-                        && thisObject != null
-                        && thisObject.getClass() != method.getDeclaringClass()) {
-                    try {
-                        java.lang.invoke.MethodHandle handle = java.lang.invoke.MethodHandles
-                                .lookup()
-                                .unreflectSpecial(method, method.getDeclaringClass())
-                                .bindTo(thisObject);
-                        return handle.invokeWithArguments(args);
-                    } catch (Throwable ignored) {
-                    }
-                }
-                return method.invoke(
-                        java.lang.reflect.Modifier.isStatic(method.getModifiers())
-                                ? null : thisObject, args);
-            } catch (UnsatisfiedLinkError e) {
-                XposedLog.log("[libxposed] native proceed failed, default: " + method);
-                return defaultValue(method.getReturnType());
+                // 用 LSPlant 的 backup 执行“被 Hook 的那一个方法体”：非虚派发，
+                // 不会像 Method.invoke 那样再次进入子类覆写导致生命周期重复执行。
+                return XposedBridge.invokeOriginalMethod(method, thisObject, args);
             } catch (InvocationTargetException e) {
-                if (hasUnsatisfiedLinkError(e)) {
-                    XposedLog.log("[libxposed] native failure in " + method + ", default");
-                    return defaultValue(method.getReturnType());
-                }
                 throw e.getCause() == null ? e : e.getCause();
-            } finally {
-                io.vt.xposed.Hooker.endBypass();
             }
         }
     }

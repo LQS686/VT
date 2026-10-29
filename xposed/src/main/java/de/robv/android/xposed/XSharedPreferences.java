@@ -22,6 +22,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
  */
 public class XSharedPreferences implements SharedPreferences {
     private static volatile File mirrorBase;
+    private static final Set<String> MISSING_LOGGED =
+            Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
 
     private final String packageName;
     private final String prefFileName;
@@ -30,6 +32,7 @@ public class XSharedPreferences implements SharedPreferences {
     private final List<OnSharedPreferenceChangeListener> listeners = new CopyOnWriteArrayList<>();
     private volatile long lastModified;
     private volatile boolean loaded;
+    private volatile boolean missingFile;
 
     public XSharedPreferences(String packageName) {
         this(packageName, packageName + "_preferences");
@@ -90,6 +93,7 @@ public class XSharedPreferences implements SharedPreferences {
     @Override
     public String getString(String key, String defValue) {
         ensureLoaded();
+        logMissing(key);
         Object value = values.get(key);
         return value instanceof String ? (String) value : defValue;
     }
@@ -98,6 +102,7 @@ public class XSharedPreferences implements SharedPreferences {
     @SuppressWarnings("unchecked")
     public Set<String> getStringSet(String key, Set<String> defValues) {
         ensureLoaded();
+        logMissing(key);
         Object value = values.get(key);
         if (value instanceof Set) {
             return new HashSet<>((Set<String>) value);
@@ -108,6 +113,7 @@ public class XSharedPreferences implements SharedPreferences {
     @Override
     public int getInt(String key, int defValue) {
         ensureLoaded();
+        logMissing(key);
         Object value = values.get(key);
         return value instanceof Integer ? (Integer) value : defValue;
     }
@@ -115,6 +121,7 @@ public class XSharedPreferences implements SharedPreferences {
     @Override
     public long getLong(String key, long defValue) {
         ensureLoaded();
+        logMissing(key);
         Object value = values.get(key);
         return value instanceof Long ? (Long) value : defValue;
     }
@@ -122,6 +129,7 @@ public class XSharedPreferences implements SharedPreferences {
     @Override
     public float getFloat(String key, float defValue) {
         ensureLoaded();
+        logMissing(key);
         Object value = values.get(key);
         return value instanceof Float ? (Float) value : defValue;
     }
@@ -129,6 +137,7 @@ public class XSharedPreferences implements SharedPreferences {
     @Override
     public boolean getBoolean(String key, boolean defValue) {
         ensureLoaded();
+        logMissing(key);
         Object value = values.get(key);
         return value instanceof Boolean ? (Boolean) value : defValue;
     }
@@ -136,6 +145,7 @@ public class XSharedPreferences implements SharedPreferences {
     @Override
     public boolean contains(String key) {
         ensureLoaded();
+        logMissing(key);
         return values.containsKey(key);
     }
 
@@ -159,10 +169,12 @@ public class XSharedPreferences implements SharedPreferences {
     public synchronized void reload() {
         File file = resolveFile();
         if (file == null || !file.isFile()) {
+            missingFile = true;
             values.clear();
             loaded = true;
             return;
         }
+        missingFile = false;
         lastModified = file.lastModified();
         Map<String, Object> parsed = new HashMap<>();
         try (FileInputStream input = new FileInputStream(file)) {
@@ -214,6 +226,15 @@ public class XSharedPreferences implements SharedPreferences {
     private void ensureLoaded() {
         if (!loaded) {
             reload();
+        }
+    }
+
+    private void logMissing(String key) {
+        if (!missingFile || key == null) return;
+        if (MISSING_LOGGED.size() >= 300) return;
+        String id = packageName + "/" + prefFileName + ":" + key;
+        if (MISSING_LOGGED.add(id)) {
+            io.vt.xposed.XposedLog.log("[XSharedPreferences] missing " + id);
         }
     }
 }
