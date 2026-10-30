@@ -88,6 +88,17 @@ class DebugControlActivity : Activity() {
                             "stopped ${guest.label}"
                         }
                     }
+                    "rmcache" -> {
+                        val guest = store.findBySourcePackage(pkg) ?: store.getById(pkg)
+                        if (guest == null) "no guest $pkg" else {
+                            GuestLauncher(this@DebugControlActivity, store).stop(guest)
+                            Thread.sleep(800)
+                            val cache = java.io.File(guest.dataDir, "cache")
+                            cache.deleteRecursively()
+                            cache.mkdirs()
+                            "cache cleared ${guest.label}"
+                        }
+                    }
                     "clear" -> {
                         val guest = store.findBySourcePackage(pkg) ?: store.getById(pkg)
                         if (guest == null) "no guest $pkg" else {

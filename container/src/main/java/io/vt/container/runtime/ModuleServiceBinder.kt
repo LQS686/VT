@@ -36,8 +36,10 @@ class ModuleServiceBinder(
         when (code) {
             1 -> return replyInt(reply, 102)
             2 -> return replyString(reply, "LSPosed")
-            3 -> return replyString(reply, "0.1.0")
-            4 -> return replyLong(reply, 1L)
+            // 与 LibxposedBridge 保持一致：框架身份必须是 LSPosed 2.2.1，
+            // 模块会校验 version/versionCode，VT 自身版本会让自检失败。
+            3 -> return replyString(reply, "2.2.1")
+            4 -> return replyLong(reply, 7912L)
             5 -> return replyLong(reply, 2L) // PROP_CAP_REMOTE
             10, 11 -> return replyStringList(reply, scope)
             12 -> {

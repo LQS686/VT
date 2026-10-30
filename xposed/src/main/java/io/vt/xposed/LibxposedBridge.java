@@ -100,12 +100,15 @@ final class LibxposedBridge implements XposedInterface {
 
     @Override
     public String getFrameworkVersion() {
-        return "0.1.0";
+        // 必须与 framework 名一致地报告 LSPosed 身份：Dyyds 等模块会校验
+        // framework version/versionCode，报 VT 自己的 0.1.0 会让 native 自检
+        // 判定"验证失败"并中止初始化。7912/2.2.1 是 LSPosed 2.2.1 的实际值。
+        return "2.2.1";
     }
 
     @Override
     public long getFrameworkVersionCode() {
-        return 1L;
+        return 7912L;
     }
 
     @Override

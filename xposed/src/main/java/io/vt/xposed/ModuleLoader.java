@@ -107,7 +107,7 @@ final class ModuleLoader {
                 }
                 ModuleClassLoader classLoader =
                         new ModuleClassLoader(module.apkPath, resolveNativeLibDir(module),
-                                XposedRuntime.class.getClassLoader());
+                                XposedRuntime.class.getClassLoader(), module.packageName);
                 XposedLog.log("加载模块 " + module.label + " (" + module.packageName + "), entry=" + entries);
                 String failure = null;
                 for (String entry : entries) {
@@ -370,8 +370,52 @@ final class ModuleLoader {
 
     /** Child-first for module classes, parent-first for the Xposed API and platform classes. */
     static final class ModuleClassLoader extends PathClassLoader {
-        ModuleClassLoader(String apkPath, String nativeLibDir, ClassLoader parent) {
+        private final String moduleApkPath;
+        private final String modulePackage;
+        private final String abi;
+        private final Set<String> apkNativeEntries = new HashSet<>();
+
+        ModuleClassLoader(String apkPath, String nativeLibDir, ClassLoader parent,
+                          String packageName) {
             super(apkPath, nativeLibDir, parent);
+            this.moduleApkPath = apkPath;
+            this.modulePackage = packageName;
+            this.abi = android.os.Build.SUPPORTED_ABIS.length > 0
+                    ? android.os.Build.SUPPORTED_ABIS[0] : "arm64-v8a";
+        }
+
+        /**
+         * 真机模块（extractNativeLibs=false）的 .so 直接从 APK 内加载，
+         * 加载路径形如 …/base.apk!/lib/<abi>/lib.so。Dyyds 的 native 自检
+         * 依赖该形态（解析自身 ELF/APK），解压到宿主目录会让它判"验证失败"。
+         */
+        @Override
+        public String findLibrary(String name) {
+            if ("com.ss.android.ugc.aweme.yyds".equals(modulePackage)) {
+                String mapped = System.mapLibraryName(name);
+                String entry = "lib/" + abi + "/" + mapped;
+                synchronized (apkNativeEntries) {
+                    if (apkNativeEntries.isEmpty()) apkNativeEntries.addAll(listNativeEntries());
+                    if (apkNativeEntries.contains(entry)) {
+                        return moduleApkPath + "!/" + entry;
+                    }
+                }
+            }
+            return super.findLibrary(name);
+        }
+
+        private List<String> listNativeEntries() {
+            List<String> result = new ArrayList<>();
+            try (ZipFile zip = new ZipFile(moduleApkPath)) {
+                java.util.Enumeration<? extends ZipEntry> entries = zip.entries();
+                while (entries.hasMoreElements()) {
+                    ZipEntry entry = entries.nextElement();
+                    String n = entry.getName();
+                    if (n.startsWith("lib/") && n.endsWith(".so")) result.add(n);
+                }
+            } catch (Throwable ignored) {
+            }
+            return result;
         }
 
         @Override

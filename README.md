@@ -9,7 +9,9 @@
 > 浏览书城推荐流与书籍详情，但打开章节正文仍会收到服务端 `ILLEGAL_ACCESS`（code 110）的
 > “当前版本不安全”防拷页——这是服务端防盗版校验，无 root 容器无法可靠绕过。详见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。
 > **NewPipe 0.29.1** 主界面/设置页/PlayerService，**Telegram 13.1.0** 引导页/手机号页/Proxy Settings 均可用。
-> 抖音短信登录的容器侧 `onActivityResult` 丢失已修复，滑块后的验证码页仍待真实手机号复测。
+> **抖音短信登录**：容器侧 `onActivityResult` 丢失已修复；发码请求本身未被容器改写，
+> 但服务端拒发码（`error_code=3053` / "系统繁忙"），拿不到滑块挑战——同机官方抖音
+> 也因 bdturing 插件缺失过不了同一关。详见兼容性 3.6.28。
 
 ## 它解决什么
 
@@ -201,12 +203,13 @@ uiautomator）：
 
 ```
 app/                 Compose 管理器（应用/模块/日志/设置/导入/更新）
-container/           容器内核：导入器、GuestRecord/ModuleRecord、GuestRuntime、GuestSession、进程槽
+container/           容器内核：导入器、GuestRecord/ModuleRecord、GuestRuntime、PackageManagerHooks、GuestIdentity、GuestSession、进程槽
 xposed/              Xposed API 82 + LSPlant/Dobby JNI + MiniDebugInfo 符号解析
   src/main/cpp/third_party/lsplant/   源码构建的最新 LSPlant（LGPL-3.0）
   src/main/cpp/xz/                    xz-embedded（0BSD），解压 .gnu_debugdata
 sample-app/          端到端测试 Guest（多 Activity、Application、数据计数）
 sample-module/       示例 Xposed 模块（Hook getMessage / appTag）
+sample-libxposed/    libxposed API 示例模块
 docs/                架构、兼容性、测试证据
 scripts/             adb/OCR UI 自动化与冒烟场景
 ```

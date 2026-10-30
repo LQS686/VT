@@ -16,8 +16,6 @@ object AxmlManifestParser {
     private const val RES_XML_END_ELEMENT = 0x0103
     private const val TYPE_STRING = 0x03
     private const val TYPE_INT_BOOLEAN = 0x12
-    private const val TYPE_FIRST_COLOR_INT = 0x1c
-    private const val TYPE_LAST_COLOR_INT = 0x1f
 
     fun parseReceivers(apkPath: String): MutableList<StoredReceiverInfo> {
         val bytes = runCatching {

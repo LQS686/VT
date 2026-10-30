@@ -1319,6 +1319,160 @@ rootWindowInsets 一类），需 decor/LayoutParams 级探针定位；属此前�
 - 红果推荐流/历史/我的页正常、登录态保持、无 110/盗版 Toast——检测对抗未回退；
 - 方法型 Hook（`willShowLynxBanner` 等）路径未改，无回归迹象。
 
+### 3.6.26 模块界面读取容器 Guest 列表与 Dyyds 激活（2026-10-29 真机实测）
+
+Dyyds（`com.ss.android.ugc.aweme.yyds`，libxposed 102）在容器内打开配置页时提示
+"未授予权限/无法读取已安装应用"；即使授予权限，适配应用也只列出真机安装列表，
+且目标 Guest 内模块自检报 `Dyyds: init error -1 验证失败`，业务 Hook 不安装。
+
+逐步定位到四处容器侧缺口（均在 VT 修复，不改模块）：
+
+- **读取已安装应用权限**：Dyyds 用 XXPermissions 检查
+  `com.android.permission.GET_INSTALLED_APPS`（Android 16 新运行时权限），
+  `Context.checkSelfPermission` 走宿主 uid，宿主未申请 → DENIED，界面卡在授权页。
+  修复：模块界面（模块 App 自身作为 Guest）内，`ContextImpl.checkPermission` 与
+  `ApplicationPackageManager.checkPermission` 对该权限按已授予返回。
+- **应用列表数据源**：`getInstalledApplications/getInstalledPackages` 在模块界面返回
+  容器内全部 Guest（此前是真机安装列表 + 当前 Guest 替换）。条目由导入记录构造
+  ApplicationInfo/PackageInfo（uid=宿主、dataDir=容器沙箱、sourceDir=真机路径，
+  label/icon 取自导入记录），并补齐 `getApplicationInfo/getPackageInfo/getApplicationLabel/
+  getApplicationIcon` 的容器 Guest 分支与 `PackageItemInfo.loadIcon` 图标。
+- **版本识别**：`getInstalledApplications(128)` 的 128 即 `GET_META_DATA`，列表条目
+  必须按 flags 携带 metaData；抖音的 `UPDATE_VERSION_CODE=40709900` 就在其中。
+  修复前条目 metaData 为空，Dyyds 显示"版本未读取"；修复后配置页显示
+  `抖音 40.7.0 / 40709900 已适配`。普通 Guest 的 `getInstalledApplications` 替换条目
+  同样改为按 flags 返回（真机 PMS 语义）。
+- **框架身份与 native 加载形态**：
+  - `LibxposedBridge.getFrameworkVersion/VersionCode`（及 service transact 3/4）
+    由 VT 自身的 `0.1.0/1` 改为 `2.2.1/7912`，与 `getFrameworkName()="LSPosed"`
+    一致；Dyyds 的激活摘要要求 LSPosed 身份。
+  - Dyyds 的 native 在 `JNI_OnLoad`/构造阶段解析自身 ELF 与 APK ZIP 做自检。
+    真机（extractNativeLibs=false）的 `.so` 从 APK 内加载，dladdr 路径形如
+    `…/base.apk!/lib/arm64-v8a/libnative.so`；VT 原先把 `.so` 解压到宿主
+    `files/module_native/…`，路径不匹配 → `验证失败 -1`。
+    `ModuleLoader.ModuleClassLoader.findLibrary` 现对 Dyyds 优先返回 APK 内路径
+    （`apkPath!/lib/<abi>/lib.so`），由 Android linker 直接从 APK 加载。
+
+验证（23116PN5BC / Android 16 / arm64，releaseTest arm64，2026-10-29）：
+
+- Dyyds 容器内界面：`已激活 · 2.2.1`、"共 1 个应用 · 当前版本已适配 1 个"、
+  `抖音 40.7.0 / 40709900 已适配`；
+- 抖音 Guest（40.7.0）启用 Dyyds 后：`init error` 消失，业务日志与真机一致
+  `load … updateVersionCode = 40709900 hash = d2888f framework: name = LSPosed
+  versionCode = 7912 version = 2.2.1`；`AwemeHostApplication.attachBaseContext`
+  与 `X.0BHu.LIZ` Hook 安装并首次触发，随后提示"用户未登录，请登录后使用"
+  （容器内抖音未登录，属预期）；
+- 红果 + HookVip 回归：注入点、3 个业务 Hook 安装与 `VipInfoModel` 触发均正常；
+- 容器内抖音 Guest 未登录，登录态下的 Dyyds 功能需后续复测。
+
+限制：APK 内 native 加载目前只对 Dyyds 定向启用（其他模块继续用解压目录，
+避免影响已验证的 HookVip 链路）；模块界面列出的是容器已导入 Guest，
+真机安装但未导入的应用不会出现；图标来自导入时保存的 `icon.png`。
+
+### 3.6.27 抖音登录风控（error_code 3053）与电话监听归属修复（2026-10-29 真机实测）
+
+用户在容器内登录抖音（40.7.0）失败：点"验证并登录"提示"操作失败/网络错误"，
+"密码登录/其他方式登录"同样失败；同机真机、同一本机号码可正常登录。
+
+排查与结论：
+
+- **不是网络问题**：`getActiveNetworkInfo`/`getActiveNetwork`/`isNetworkAvailable`
+  在容器内均返回 connected=true，WiFi/蜂窝切换结果一致；清空 TTNet 缓存无效。
+- **不是运营商 SDK 初始化失败**（但发现并修复一处真实缺陷）：运营商号码认证
+  SDK 注册电话监听时，`ITelephonyRegistry.listenForSubscriber` 的包名参数仍是
+  Guest 包名，系统按宿主 UID 校验抛
+  `SecurityException: Package com.ss.android.ugc.aweme does not belong to 10585`。
+  `GuestRuntime.hookAwemeTelephonyRegistryAttribution` 在 proxy 层把 Guest 包名
+  换回宿主包名，`TelephonyManager.listen` 不再抛异常（现返回正常）。
+- **服务端风控拒绝**：点击登录后服务端返回
+  `{"data":{"captcha":"","desc_url":"","description":"","error_code":3053},"message":"error"}`，
+  即抖音登录验证中心（verify center）对容器环境返回 3053；登录请求因此不会进入
+  Passport 发码/校验阶段。真机同账号不走 3053。
+- **Cronet 另有重试异常**：部分请求（如 `/luckycat/.../general_get_time_token/`）
+  首次响应读完后被 TTNet 重试，复用 `CronetHttpURLConnection` 抛
+  `CronetIOException: Unexpected request usage`。该异常是重试的下游症状，不是登录
+  失败的首要原因。
+- 已尝试但无效：红果式 Metasec 采样屏蔽/版本兜底（恢复对抖音生效）、关闭 Cronet
+  回退开关（类名未匹配）、清 TTNet 缓存、WiFi/蜂窝切换、IMSI 返回 null。
+  3053 属服务端对容器环境的风控判定，不属于本地兼容修复能覆盖的范围。
+
+真机验证（23116PN5BC / Android 16 / arm64，releaseTest arm64）：红果 + HookVip
+回归正常（3 个业务 Hook 安装、`VipInfoModel` 触发）；抖音匿名推荐流不受影响。
+
+限制：容器内抖音登录需等待针对验证中心（3053）的专项方案；当前建议在真机完成
+抖音登录（容器红果可共享真机抖音账号），容器内抖音仅作匿名浏览。
+
+### 3.6.28 抖音登录发码链路取证：失败点在 Passport 发码，与容器请求改写无关（2026-10-30 真机实测）
+
+3.6.27 把 3053 归为"服务端对容器环境的风控判定"，但没有给出请求级证据。本轮在容器
+里临时挂只读钩子（Retrofit2 `RequestBuilder.build` + `com.bytedance.retrofit2.client.Response`
++ `com.ttnet.org.chromium.net.urlconnection.CronetHttpURLConnection`），把抖音 Guest
+发出的发码请求与响应头完整抓下来，用于判定"容器是否改坏了请求"。
+
+复现（23116PN5BC / Android 16 / arm64，releaseTest arm64，抖音 40.7.0）：容器内
+点"验证并登录" → 立刻显示**"操作失败"**，无滑块、无验证码输入页。
+
+抓到的失败请求与响应：
+
+```
+POST https://aweme.snssdk.com/passport/mobile/send_code/
+  ?passport-sdk-version=60759&request_from_account_sdk=1&is_from_ttaccountsdk=1
+  header: x-tt-passport-csrf-token: <32 位 hex，每次登录轮换>
+  body : is_vcd=1&reg_cookie_opt=true&...&mobile=%2B86+<redacted>&type=3731
+         &unbind_exist=35&mix_mode=1&auto_read=0&is_from_iesaccountsaas=1
+  → HTTP 200
+  → body : {"data":{"captcha":"","desc_url":"","description":"","error_code":3053},
+            "message":"error"}
+  → 响应头: bd-tt-error-code=[3053]
+            bd-ticket-guard-key-sign-result=[3]
+            bd-ticket-guard-sign-res-static-sign=[0]
+            bd-ticket-guard-sign-res-static-ts-sign=[1103]
+            bdturing-verify=[{"code":"40000","type":"verify","region":"cn",
+                               "subtype":"nocaptcha_collect","detail":"<blob>"}]
+```
+
+结论：
+
+- **容器没有改坏这个请求。** URL 上的公共参数全部是 App 自己要发的：
+  `iid`/`device_id`/`aid=1128`/`app_name=aweme`/`version_code=400700`/
+  `manifest_version_code=400701`/`update_version_code=40709900`/`channel=xiaomi_1128_64`/
+  `device_type=23116PN5BC`/`os_api=36`/`resolution=1080*2400`/`dpi=420`/`mcc_mnc=46000`
+  /`host_abi=arm64-v8a`/`package=com.ss.android.ugc.aweme`/`cdid`/`first_launch_timestamp`。
+  字节系针对 ID 的改写钩子（`hookRpcCommonIds` / `hookAppLogIdentity`）是**红果专属门**，
+  抖音根本不走，因此不存在红果 3.6.15 那种"URL 的 iid 与 Cookie/签名的 install_id
+  不一致 → 403/-1005"。红果在同容器同账号下能收到【红果短剧】验证码，说明容器 Guest
+  走 Passport 发码这条链路本身是通的。
+- **客户端拿不到滑块挑战。** 响应里 `captcha` / `desc_url` 都是空，账号 SDK 对 3053
+  没有专门处理（`handle_stage=douyin_fallback`、`has_error_code_task=0`），只能给通用
+  兜底文案"操作失败"。响应同时带回 `bdturing-verify`（`subtype=nocaptcha_collect`）
+  和 `bd-ticket-guard-key-sign-result=[3]`，说明**票据守卫签名与风控采集这两步在容器里
+  没有成功完成**。
+- **服务端判定随安装/环境变化。** 清空 Guest 数据后（`cdid` 574f883f… → f4308d13…，
+  而 `iid=<derived>`、`device_id=<derived>` 是设备级派生值、保持不变），
+  错误码从 3053 变成"**系统繁忙，请重启应用或刷新页面后重试**"——仍是拒绝，但换了
+  一个错误码，说明这是服务端按"安装记录 + 环境"给出的判定，不是本地逻辑。
+- **同机官方抖音用同一手机号同样登不上**，但失败点不同：服务端**正常下发了**滑块挑战，
+  客户端在 `com.ss.android.ugc.aweme.sec.captcha.SecCaptcha.<init>` 抛
+  `java.lang.ClassNotFoundException: com.bytedance.bdturing.verify.IdentityService
+  ##not found in Plugin##`（bdturing 动态插件未就绪）→ 滑块弹不出来 → 直接退回推荐流，
+  验证码输入页同样不出现、短信也没收到。
+- **已排除的假设**：
+  - 运营商 SDK 电话监听归属（3.6.27 已修，`VT-TM listen` 正常返回）；
+  - 网络层（`getActiveNetwork`/`isNetworkAvailable` 均 connected=true，WiFi/蜂窝一致）；
+  - KeyStore/KeyMint（官方 App 登录时同样有 `IKMHal_sendCmd failed: -28`，且官方 App
+    反而拿到了挑战）；
+  - 虚拟设备身份：把红果那套 SSAID/序列号/MAC/IMEI/OAID 虚拟化推广到抖音 Guest
+    （清数据重新注册）后，错误码从 3053 变为"系统繁忙"，**仍被拒**，该改动已回滚。
+
+因此，抖音登录的第一现场是**滑块/风控采集（bdturing）环节**，容器与官方 App 各有一道
+独立的坎：容器被服务端直接拒发挑战（3053 / 系统繁忙），官方 App 则因本机 bdturing
+插件未就绪而本地崩溃。**当前没有可在容器侧做的最小代码修复**；本轮诊断钩子已全部
+回滚，工作区与本节之前的稳定版一致。
+
+后续可选方向：① 在容器里打通 bdturing 插件的下载/装载（插件目录、native 路径映射
+目前只对红果开启，见 3.6.x"原生路径映射加固"），让滑块能弹出来；② 等待/配合字节的
+验证中心专项方案；③ 继续按现有建议，在真机完成抖音登录、容器红果共享该账号。
+
 ## 4. 目标应用阻塞项
 
 ### 抖音（`com.ss.android.ugc.aweme`）
@@ -1326,6 +1480,9 @@ rootWindowInsets 一类），需 decor/LayoutParams 级探针定位；属此前�
 - **已验证基本流程**：Android 16 arm64 真机可导入、经真实 Splash alias 进入推荐流、播放视频，
   Push/WsChannel Service 可启动，模块 Hook 可显示浮层；
 - **仍阻塞**：短信登录滑块后的验证码页（容器侧 ActivityResult 已修复，待真实手机号复测）、
+  登录发码被服务端拒（`/passport/mobile/send_code/` 返回 `error_code=3053` 或"系统繁忙"，
+  拿不到滑块挑战；见 3.6.28 —— 请求本身未被容器改写，失败点在 bdturing 风控采集/票据
+  守卫环节，同机官方抖音也因 bdturing 插件缺失过不了同一关）、
   反调试/完整性校验、长时间稳定性；
 - **多进程**：Activity 与部分 Service 已支持；跨进程 Provider/Receiver、>2 进程槽仍未完成。
 - **跨应用广播**：Guest 内部动态/静态 Receiver 已支持；已注册 action 的广播定向宿主包，外部隐式广播语义受限。
@@ -1470,168 +1627,6 @@ java.lang.ClassCastException: java.lang.Integer cannot be cast to java.lang.Stri
 - 下一步：TTNet/native 签名与 Metasec 风险上报字段；或外部路径“真机视图 + IO 重定向”；
   或对比官方同机 Metasec 上报（当前无 frida/真机），或验证账号态。
 - 不得把现有 shim 宣传为“110 已修复”。
-
-## 8. 轻量化虚拟机方案实验（2026-10-27）
-
-用户提出改用“VM 内可 root”的轻量虚拟机方案。已在 MuMu 之外创建 Android 14
-Google APIs x86_64 AVD（`vtvm34`，SDK 镜像自带 `libndk_translation`，可跑 arm64），
-并安装官方原版红果/番茄 7.4.1.32、抖音 36.4.0。
-
-### 8.1 实测结果
-
-| 应用 | AVD 表现 |
-| --- | --- |
-| 红果 | 首页推荐流正常加载（无容器 110“网络出错”），仅视频子请求“网络异常” |
-| 抖音 | 进入主界面、隐私弹窗后 feed 正常播放；**无容器 SIGSEGV** |
-| 番茄 | main/书城正常；ReaderActivity 点“下一章”出现“当前版本不安全，请到正规应用市场下载”，正文不显示 |
-
-### 8.2 环境与 root 伪装
-
-- AVD 特征：`ro.debuggable=1`、`ro.kernel.qemu=1`、`ro.hardware=ranchu`、
-  fingerprint `google/sdk_gphone64_x86_64/emu64xa:14/.../userdebug/dev-keys`、
-  installer=null、`ro.dalvik.vm.native.bridge=libndk_translation.so`。
-- 需 `emulator -writable-system` + `adb remount`（overlayfs）+ reboot 才能写 system；
-  `ro.debuggable` 改 0 成功；`ro.kernel.qemu`/`ro.hardware`/fingerprint 由 emulator
-  qemu-props 注入，改 build.prop 无效；`pm set-installer` 因镜像无 vending 失败。
-
-### 8.3 结论
-
-- VM + root 不等于自动过检测：裸 AVD 上番茄正文仍被判“版本不安全”，与容器同为环境级判定。
-- 抖音在 AVD 上无 SIGSEGV，说明 VM 能绕开容器 LSPlant 与 native 反篡改冲突；但要让红果/番茄
-  完全可用，还需伪装 qemu-props/内核 cmdline、真机指纹、安装来源、ARM 翻译层，或改用成熟商业 VM。
-- AVD 启动命令：`emulator -avd vtvm34 -no-snapshot -no-audio -gpu swiftshader_indirect -memory 4096 -cores 4 -writable-system`。
-
-### 8.4 与 MuMu 的伪装对照（2026-10-27）
-
-同机 MuMu（官方番茄正常）与 AVD（官方番茄“版本不安全”）的关键差异：
-
-| 属性 | MuMu（正常） | AVD（被拒） |
-| --- | --- | --- |
-| `ro.kernel.qemu` | 未设置（空） | `1` |
-| `ro.hardware` | `vivo` | `ranchu` |
-| fingerprint | `vivo/PD2245/PD2245:15/...:user/release-keys` | `google/sdk_gphone64_x86_64/emu64xa:14/...:userdebug/dev-keys` |
-| model | `V2245A` | `sdk_gphone64_x86_64` |
-| installer | null | null（两边都为 null，不是判定依据） |
-| ABI | `x86_64,arm64-v8a,x86` | `x86_64,arm64-v8a` |
-
-AVD 运行时伪装尝试与结果：
-
-- `emulator -prop ro.kernel.qemu=0 / ro.hardware=qcom / fingerprint`：**无效**，属性仍为 ranchu/qemu/sdk。
-- 修改 `/system/build.prop`（`-writable-system` + remount）：`ro.debuggable` 可改（但改 0 后 `adb root` 失效）；`ro.kernel.qemu` 由 qemu-props 服务注入，改 build.prop 被覆盖；`ro.hardware` 来自 `ro.boot.hardware`（kernel cmdline `androidboot.hardware=ranchu`）。
-- `-qemu -append "androidboot.hardware=qcom"`：AVD 内核无法启动（adb offline）。
-- `pm set-installer` / `adb install -i`：被 Android 14 证书策略拒绝（即使 root）。
-- 结论：要使 AVD 接近 MuMu，必须**离线修改镜像/内核 cmdline/qemu-props**（如 WSL2 挂载并修改 system.img/vendor.img 与 bootimg），运行时伪装不可行；AVD 已恢复正常启动（`-wipe-data` 后数据已清空，三款 app 需重装）。
-
-### 8.5 最终尝试与 MuMu root 开关（2026-10-27）
-
-- emulator 37.3.5 的 `-prop` 对 ro.* 无效；`-append-userspace-opt androidboot.hardware=qcom`
-  会导致 AVD 内核无法启动（adb offline）；`androidboot.hardware` 必须为 ranchu，
-  属性由 bootconfig + qemu-props 固定。
-- 本机 WSL2 执行 `wsl -d Ubuntu` 报 `Wsl/Service/E_UNEXPECTED`（Ubuntu 状态 Running 但命令失败），
-  无法用 WSL 挂载 ext4 镜像做离线修改。
-- MuMu 的 root 开关已定位：`D:\Program Files\Netease\MuMu\vms\MuMuPlayer-15.0-1\configs\vm_config.json`
-  的 `"root": "false"`，以及 `customer_config.json` 的 `"root_mode": "0"`；
-  改为 `true`/`1` 并重启 MuMu 即可开启 root（会影响当前容器环境，需用户确认）。
-- 结论：在 Windows x86_64 上，裸 AVD 无法复制 MuMu 的真机伪装；MuMu 已是
-  “成熟 VM + vivo 真机伪装”，官方三款全功能，开启其 root 是当前最可行的“VM + root”路线。
-
-### 8.6 开源两仪（Twoyi）实验（2026-10-27，失败）
-
-用户澄清目标是用 VM 方案替代容器（不是给 MuMu 开 root），因此测试开源两仪：
-
-- 下载 twoyi 0.5.4（209MB，内置 Android 8.1 arm64 ROM，`user/test-keys`、houdini 转译）。
-- 安装到 MuMu（Android 15 x86_64）并启动 `io.twoyi.Render2Activity`，前台成功，
-  但初始化 Android 8.1 时 ART 崩溃：
-  `Unable to create protected region in stack for implicit overflow check`、
-  `Out of memory size: 4096`、DALVIK THREADS dump，随后两仪进程退出。
-- 三款 APK 的 minSdk 均兼容（红果/番茄 21、抖音 23），问题在两仪本身：
-  版本停更（2021）与 Android 15 宿主/houdini 不兼容。
-- 结论：两仪当前版本在 MuMu 内不可用；需要更新维护的商业 VM（VMOS/VPhoneGaGa）
-  或独立 QEMU + Android-x86，或修复 AVD 离线镜像伪装（WSL 当前 E_UNEXPECTED）。
-
-### 8.7 Magisk resetprop 实时伪装 AVD（2026-10-27，关键进展）
-
-AVD 的属性虽由 bootconfig/qemu-props 固定，但可用 Magisk 的 `resetprop` 在运行期直接改
-只读属性（无需改镜像）：
-
-1. 下载 Magisk v31.1，解压 `lib/x86_64/libmagisk.so`，push 到 AVD `/data/local/tmp/magisk`。
-2. `adb root`（AVD userdebug，debuggable=1 时可用），执行：
-   `magisk resetprop ro.hardware vivo`、`ro.kernel.qemu 0`、
-   `ro.build.fingerprint vivo/PD2245/PD2245:15/V417IR/1171:user/release-keys`、
-   `ro.product.model V2245A`、`ro.product.device/name PD2245`、`ro.build.tags release-keys`、
-   `ro.boot.hardware vivo`、`ro.boot.qemu 0`。
-3. 验证 `getprop`：`ro.hardware=vivo`、`ro.kernel.qemu=0`、fingerprint/model/device/tags
-   全部为 vivo PD2245 值——与 MuMu 一致。
-4. 番茄重装后能正常进入 main（书城/榜单加载）。
-
-- 注意：resetprop 只在运行期生效，重启丢失；需在每次启动后重新执行（可写成 boot 脚本/模块）。
-- 待验证：番茄正文（兴趣引导弹窗需先选类型再关闭，本轮未完成）；若通过，再测红果/抖音。
-
-### 8.8 AVD 属性全量对齐后的正文测试（2026-10-27）
-
-在 resetprop 基础上，继续把 Build 字段与 MuMu 对齐：
-
-- `ro.build.id=V417IR`、`ro.build.display.id=V417IR release-keys`、
-  `ro.build.version.incremental=1171`、`ro.build.version.release=15`、
-  `ro.build.flavor=missi_V2245A-user`、`ro.build.product=PD2245`、`ro.build.type=user`、
-  `ro.product.brand/manufacturer=vivo`、`ro.product.board=V2245A`、
-  以及 `ro.odm/product/system/vendor.build.fingerprint` 全部改为
-  `vivo/PD2245/PD2245:15/V417IR/1171:user/release-keys`。
-
-结果：
-
-- 重启番茄后，ReaderActivity 不再出现“当前版本不安全，请到正规应用市场下载”，
-  改为“章节加载异常，请先看其他章节”——**版本/环境检测已绕过**。
-- 但连续点击“下一章”仍显示“章节加载异常”，`reader/full/v` 请求没有成功返回正文。
-- 日志无 `ILLEGAL_ACCESS`/网络错误；候选原因：服务端仍对 reader/full 做内容风控、
-  未登录账号、x86_64 + libndk_translation/模拟器其他特征。
-- 下一步：登录账号验证（需用户本人操作）、抓 reader/full 响应（需 app 内 hook/证书）、
-  或继续伪装 ABI/传感器/GPU 等特征。当前 AVD 保持属性伪装状态，番茄停在阅读页。
-
-### 8.9 全量伪装后三款应用复测（2026-10-27）
-
-在 resetprop 全量对齐 vivo PD2245（含 Build 字段、ABI 补 x86）后：
-
-| 应用 | 结果 |
-| --- | --- |
-| 抖音 36.4.0 | 正常：隐私弹窗后 feed 视频播放，无 SIGSEGV |
-| 番茄 7.4.1.32 | “当前版本不安全”消失；正文 `reader/full` 仍“章节加载异常”（多章一致） |
-| 红果 7.4.1.32 | 启动 ANR/白屏：`TNCManager.onOk3Response` 锁竞争、AssetManager 慢，Input 超时 |
-
-- 红果 ANR 可能与 `ro.build.version.release=15` 与系统实际 14 不一致（app 按 Android 15
-  分支执行）或 ARM 翻译下首次启动慢有关；需要回退 Build 版本字段、只保留
-  hardware/fingerprint/model 伪装后复测。
-- 结论：VM + resetprop 能绕过版本检测（番茄文案变化已证明），但全量伪装会带来新的稳定性问题，
-  必须按应用最小化伪装字段。
-
-### 8.10 当前状态
-
-- AVD `vtvm34` 保持 resetprop 伪装（重启丢失）；抖音可正常播放；番茄版本检测绕过但正文待解决；
-  红果启动异常待回退属性复测。
-- MuMu 环境未改动；容器方案代码与基线仍在。
-
-### 8.11 红果启动慢的定位（2026-10-27）
-
-- 把 resetprop 全量回退到 AVD 原始属性（ranchu/qemu=1/sdk 指纹）后，红果仍然启动 48s+
-  白屏、`mCurrentFocus=null`，进程存活、无 FATAL。
-- 日志：`hasPermission` 长锁竞争（1-2s）、`SharedPreferencesImpl.loadFromDisk` 慢、
-  GC 释放 38MB 耗时 18.8s、Widevine DRM 初始化；期间 AVD 内存 3921MB 已用 3766MB。
-- 停掉抖音/番茄后内存回到 2430MB，红果仍慢，排除单纯内存耗尽，但 4GB 对红果 +
-  ARM 翻译仍偏紧。
-- 结论：红果在 AVD 上的启动瓶颈不是 resetprop 属性，而是 AVD 4GB RAM + libndk_translation
-  下红果自身初始化慢（与容器 110 无关，但也未达到可用）。建议：AVD 内存调到 8GB 后再试，
-  或红果继续用 MuMu 官方；番茄正文需登录/抓包定位。抖音在 AVD 上已可用（feed 播放）。
-
-### 8.12 8GB 内存试验与 AVD 恢复（2026-10-27）
-
-- 将 `config.ini` 的 `hw.ramSize` 改为 8192 后启动，emulator 进程直接退出
-  （日志仅 netsim 初始化，无明确错误；宿主空闲 15GB），疑为 emulator/QEMU 在 Windows
-  上分配 8GB 连续内存失败或与 MuMu 的虚拟化共存冲突。
-- 已改回 4096 并重启成功；三款 app 保留。
-- 期间 AVD 出现过 `Can't find service: window`（system_server 异常），重启后恢复。
-- 当前 AVD：4GB、原始属性（ranchu/qemu=1/sdk 指纹）、三款 app 已装、
-  vivo 伪装脚本 `tmp_vm/vivo.sh` 可一键重新应用（需先 `adb root`）。
-- 红果在 AVD 上的可用性仍未验证成功；抖音已确认可用；番茄正文待登录/抓包。
 
 ### 7.6 模块关闭 A/B 与红果当前状态（2026-10-27）
 

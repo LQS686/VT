@@ -16,6 +16,9 @@ import android.content.pm.ProviderInfo
 import android.content.pm.PackageManager
 import android.content.pm.Signature
 import android.content.pm.SigningInfo
+import android.graphics.BitmapFactory
+import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import android.os.Bundle
 import android.content.res.AssetManager
 import android.content.res.Configuration
@@ -35,7 +38,6 @@ import io.vt.container.data.ModuleStore
 import io.vt.container.data.StoredActivityInfo
 import io.vt.container.data.syntheticInstalledNativeLibDir
 import io.vt.container.data.syntheticInstalledSourceDir
-import io.vt.container.data.syntheticInstalledSplitDir
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import io.vt.xposed.Hooker
@@ -44,7 +46,6 @@ import io.vt.xposed.XposedLog
 import io.vt.xposed.XposedRuntime
 import java.io.File
 import java.lang.reflect.Field
-import java.lang.reflect.Method
 
 class GuestSession(
     val host: Application,
@@ -188,18 +189,10 @@ class GuestSession(
         // 缓存：列表查询与直接查询必须返回同一份视图，
         // 否则 uid/dataDir/sourceDir 的比对会出现实例级差异。
         publicAppInfoCache?.let { return it }
-        val info = ApplicationInfo(appInfo)
-        val realSource = record.installedSourceDir?.takeIf { it.isNotBlank() }
-            ?: syntheticInstalledSourceDir(record.sourcePackage)
-        info.sourceDir = realSource
-        info.publicSourceDir = realSource
-        val realSplits = record.installedSplitSourceDirs.filter { it.isNotBlank() }
-        info.splitSourceDirs = if (realSplits.isNotEmpty()) realSplits.toTypedArray() else null
-        info.splitPublicSourceDirs = info.splitSourceDirs
-        info.nativeLibraryDir = record.installedNativeLibDir?.takeIf { it.isNotBlank() }
-            ?: syntheticInstalledNativeLibDir(record.sourcePackage)
-        publicAppInfoCache = info
-        return info
+        return ApplicationInfo(appInfo).also {
+            applyInstalledPaths(record, it)
+            publicAppInfoCache = it
+        }
     }
 
     /**
@@ -219,15 +212,161 @@ class GuestSession(
         return copy
     }
 
-private fun buildApplicationInfo(): ApplicationInfo {
+    /**
+     * 模块界面（Xposed 模块 App 自身的 Guest）需要看到的是容器内已导入的 Guest，
+     * 而不是真机安装列表：模块配置按包名作用于容器中的同包名 Guest，
+     * 真机上安装但容器里没有的应用对它没有意义。
+     */
+    val moduleInterface: Boolean by lazy {
+        ModuleStore.hasXposedEntry(record.baseApk())
+    }
+
+    private val guestIconCache = HashMap<String, Drawable?>()
+
+    /** 容器内已导入的 Guest 应用（模块配置页的数据源）。 */
+    fun containerGuestApps(flags: Int = 0): List<ApplicationInfo> {
+        val result = ArrayList<ApplicationInfo>()
+        for (guest in GuestStore.get(host).guests.value) {
+            if (guest.sourcePackage == host.packageName) continue
+            result.add(
+                if (guest.sourcePackage == record.sourcePackage) publicAppInfoFor(flags)
+                else siblingAppInfo(guest, flags)
+            )
+        }
+        if (result.none { it.packageName == record.sourcePackage }) {
+            result.add(publicAppInfoFor(flags))
+        }
+        return result
+    }
+
+    fun containerGuestPackages(flags: Int): List<PackageInfo> =
+        containerGuestApps(flags).mapNotNull { containerGuestPackageInfo(it.packageName, flags) }
+
+    fun containerGuestAppInfo(packageName: String, flags: Int): ApplicationInfo? {
+        if (packageName == record.sourcePackage) return publicAppInfoFor(flags)
+        val guest = findGuest(packageName) ?: return null
+        return siblingAppInfo(guest, flags)
+    }
+
+    fun containerGuestPackageInfo(packageName: String, flags: Int): PackageInfo? {
+        if (packageName == record.sourcePackage) return packageInfoFor(flags)
+        val guest = findGuest(packageName) ?: return null
+        return basePackageInfo(guest, siblingAppInfo(guest, flags)).apply {
+            if (flags and PackageManager.GET_SIGNATURES != 0) {
+                @Suppress("DEPRECATION")
+                signatures = decodeSignatures(guest.signatures).toTypedArray()
+            }
+        }
+    }
+
+    fun containerGuestLabel(packageName: String): String? {
+        if (packageName == record.sourcePackage) return record.label
+        return findGuest(packageName)?.label
+    }
+
+    private fun findGuest(packageName: String): GuestRecord? =
+        GuestStore.get(host).guests.value.firstOrNull { it.sourcePackage == packageName }
+
+    /** 容器 Guest 的图标来自导入时保存的 icon.png。 */
+    fun containerGuestIcon(packageName: String): Drawable? {
+        synchronized(guestIconCache) {
+            if (guestIconCache.containsKey(packageName)) return guestIconCache[packageName]
+        }
+        val guest = findGuest(packageName)
+            ?: record.takeIf { it.sourcePackage == packageName }
+        val drawable = guest?.iconPath
+            ?.takeIf { it.isNotBlank() && File(it).isFile }
+            ?.let { path ->
+                runCatching {
+                    BitmapFactory.decodeFile(path)?.let { BitmapDrawable(host.resources, it) }
+                }.getOrNull()
+            }
+        synchronized(guestIconCache) { guestIconCache[packageName] = drawable }
+        return drawable
+    }
+
+    /**
+     * 其他 Guest 的公开视图。字段语义与 buildApplicationInfo/publicAppInfo 一致：
+     * 安装路径指向真机位置，uid/dataDir 指向容器沙箱。
+     */
+    private fun siblingAppInfo(guest: GuestRecord, flags: Int = 0): ApplicationInfo {
+        val info = baseAppInfo(guest, includeMetaData = flags and PackageManager.GET_META_DATA != 0)
+        info.appComponentFactory = guest.appComponentFactory
+            ?: if (guest.targetSdk >= Build.VERSION_CODES.P) "android.app.AppComponentFactory" else null
+        applyInstalledPaths(guest, info)
+        // loadLabel 优先使用 nonLocalizedLabel，避免在容器里解析其他 Guest 的资源。
+        info.nonLocalizedLabel = guest.label.takeIf { it.isNotBlank() }
+        // 非 0 才会让 loadIcon 走 PackageManager；实际图标由 loadIcon hook 提供。
+        info.icon = 1
+        return info
+    }
+
+    /**
+     * ApplicationInfo 的公共字段。框架内部视图与对外"真机视图"只在安装路径、
+     * appComponentFactory 和 metaData 裁剪策略上不同。
+     */
+    private fun baseAppInfo(guest: GuestRecord, includeMetaData: Boolean = true): ApplicationInfo {
         val info = ApplicationInfo()
-        info.packageName = record.sourcePackage
-        val appClassName = record.appClass?.takeIf { it.isNotBlank() } ?: "android.app.Application"
+        info.packageName = guest.sourcePackage
+        val appClassName = guest.appClass?.takeIf { it.isNotBlank() } ?: "android.app.Application"
         // 真机 PMS 里 PackageItemInfo.name 与 className 都指向 Application 类名。
         // 只填 className 会让 appInfo.name 为 null；HookVip 的 FixApplication
         // 直接 appInfo.name.equals(...) 会因此 NPE，模块初始化失败。
         info.name = appClassName
         info.className = appClassName
+        info.dataDir = guest.dataDir
+        // 真机语义：credentialProtectedDataDir 与 dataDir 同路径，
+        // deviceProtectedDataDir 位于另一受保护目录。
+        info.deviceProtectedDataDir = guest.deviceProtectedDataDir.takeIf { it.isNotBlank() }
+            ?: guest.dataDir
+        runCatching {
+            setField(
+                info,
+                "credentialProtectedDataDir",
+                guest.credentialProtectedDataDir.takeIf { it.isNotBlank() } ?: guest.dataDir
+            )
+        }
+        info.uid = Process.myUid()
+        val systemFlags = ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP or
+            0x40000000
+        info.flags = (guest.applicationFlags and systemFlags.inv()) or ApplicationInfo.FLAG_HAS_CODE
+        info.targetSdkVersion = guest.targetSdk
+        info.minSdkVersion = guest.minSdk
+        info.theme = guest.applicationTheme
+        info.processName = guest.appProcessName?.takeIf { it.isNotBlank() }
+            ?: guest.sourcePackage
+        info.taskAffinity = guest.appTaskAffinity?.takeIf { it.isNotBlank() }
+            ?: guest.sourcePackage
+        info.enabled = true
+        runCatching { setField(info, "exported", true) }
+        info.category = guest.appCategory
+        runCatching {
+            setField(
+                info,
+                "primaryCpuAbi",
+                guest.primaryCpuAbi?.takeIf { it.isNotBlank() }
+                    ?: Build.SUPPORTED_ABIS.firstOrNull()
+            )
+        }
+        if (includeMetaData) info.metaData = buildMetaDataOf(guest)
+        return info
+    }
+
+    /** 对外视图的安装路径：真机安装位置，失效时回退到合成路径。 */
+    private fun applyInstalledPaths(guest: GuestRecord, info: ApplicationInfo) {
+        val realSource = guest.installedSourceDir?.takeIf { it.isNotBlank() }
+            ?: syntheticInstalledSourceDir(guest.sourcePackage)
+        info.sourceDir = realSource
+        info.publicSourceDir = realSource
+        val realSplits = guest.installedSplitSourceDirs.filter { it.isNotBlank() }
+        info.splitSourceDirs = realSplits.takeIf { it.isNotEmpty() }?.toTypedArray()
+        info.splitPublicSourceDirs = info.splitSourceDirs
+        info.nativeLibraryDir = guest.installedNativeLibDir?.takeIf { it.isNotBlank() }
+            ?: syntheticInstalledNativeLibDir(guest.sourcePackage)
+    }
+
+    private fun buildApplicationInfo(): ApplicationInfo {
+        val info = baseAppInfo(record)
         // 真机 PMS 语义：appComponentFactory 为清单声明值（HookVip 声明 androidx 工厂），
         // 只有未声明且 targetSdk>=28 时才填 android.app.AppComponentFactory。
         // 固定填默认值会让 HookVip 一类校验清单值的自检误判为虚拟环境并自杀。
@@ -243,57 +382,22 @@ private fun buildApplicationInfo(): ApplicationInfo {
         info.publicSourceDir = info.sourceDir
         info.splitSourceDirs = runtimeApkFiles.drop(1).toTypedArray()
         info.splitPublicSourceDirs = info.splitSourceDirs
-        info.dataDir = record.dataDir
-        // 真机语义：credentialProtectedDataDir 与 dataDir 同路径，
-        // deviceProtectedDataDir 位于另一受保护目录。
-        info.deviceProtectedDataDir = record.deviceProtectedDataDir.takeIf { it.isNotBlank() }
-            ?: record.dataDir
-        runCatching {
-            setField(
-                info,
-                "credentialProtectedDataDir",
-                record.credentialProtectedDataDir.takeIf { it.isNotBlank() } ?: record.dataDir
-            )
-        }
         info.nativeLibraryDir = runtimeNativeLibDir
-        info.uid = Process.myUid()
-        val systemFlags = ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP or
-            0x40000000
-        info.flags = (record.applicationFlags and systemFlags.inv()) or ApplicationInfo.FLAG_HAS_CODE
-        info.targetSdkVersion = record.targetSdk
-        info.minSdkVersion = record.minSdk
-        info.theme = record.applicationTheme
-        info.processName = record.appProcessName?.takeIf { it.isNotBlank() }
-            ?: record.sourcePackage
-        info.taskAffinity = record.appTaskAffinity?.takeIf { it.isNotBlank() }
-            ?: record.sourcePackage
-        info.enabled = true
-        runCatching { setField(info, "exported", true) }
-        info.category = record.appCategory
-        info.metaData = buildMetaData()
-        try {
-            setField(
-                info,
-                "primaryCpuAbi",
-                record.primaryCpuAbi?.takeIf { it.isNotBlank() }
-                    ?: Build.SUPPORTED_ABIS.firstOrNull()
-            )
-        } catch (_: Throwable) {
-        }
         return info
     }
 
     /**
-     * 构造 metaData Bundle。
+     * 从导入记录还原 metaData。
      *
      * 真机上 getPackageInfo(pkg, GET_META_DATA) 与 getApplicationInfo(pkg, GET_META_DATA)
      * 都会带上 metaData；容器里如果缺失，依赖 manifest metaData 做初始化/校验的
-     * 应用会走到"读不到配置"的降级分支。
+     * 应用会走到"读不到配置"的降级分支。模块也按应用自己的元数据识别版本
+     * （抖音的 UPDATE_VERSION_CODE 等），其他 Guest 视图必须带上同一份值。
      */
-    private fun buildMetaData(): Bundle? {
-        if (record.metaData.isEmpty()) return null
+    private fun buildMetaDataOf(guest: GuestRecord): Bundle? {
+        if (guest.metaData.isEmpty()) return null
         val bundle = Bundle()
-        for ((key, encoded) in record.metaData) {
+        for ((key, encoded) in guest.metaData) {
             try {
                 when {
                     encoded.startsWith("s:") -> bundle.putString(key, encoded.substring(2))
@@ -434,14 +538,23 @@ private fun buildApplicationInfo(): ApplicationInfo {
         return constructor.newInstance(*args)
     }
 
+    /** PackageInfo 的公共字段；签名与组件列表由调用方按 flags/场景补充。 */
+    private fun basePackageInfo(guest: GuestRecord, appInfo: ApplicationInfo): PackageInfo =
+        PackageInfo().apply {
+            packageName = guest.sourcePackage
+            versionName = guest.versionName
+            // versionCode 是 int 低 32 位；长版本号高位在 versionCodeMajor。
+            // 直接 toInt() 截断会让 getLongVersionCode() 与真机不一致。
+            @Suppress("DEPRECATION")
+            versionCode = guest.versionCode.toInt()
+            runCatching { setLongVersionCode(guest.versionCode) }
+            this.applicationInfo = appInfo
+            firstInstallTime = guest.firstInstallTime.takeIf { it > 0 } ?: guest.importedAt
+            lastUpdateTime = guest.lastUpdateTime.takeIf { it > 0 } ?: guest.updatedAt
+        }
+
     private fun buildPackageInfo(): PackageInfo {
-        val info = PackageInfo()
-        info.packageName = record.sourcePackage
-        info.versionName = record.versionName
-        applyVersionCode(info)
-        info.applicationInfo = appInfo
-        info.firstInstallTime = record.firstInstallTime.takeIf { it > 0 } ?: record.importedAt
-        info.lastUpdateTime = record.lastUpdateTime.takeIf { it > 0 } ?: record.updatedAt
+        val info = basePackageInfo(record, appInfo)
         @Suppress("DEPRECATION")
         info.signatures = signatures()
         @Suppress("DEPRECATION")
@@ -452,24 +565,11 @@ private fun buildApplicationInfo(): ApplicationInfo {
         return info
     }
 
-    /**
-     * versionCode 是 int，低 32 位；长版本号的高位在 versionCodeMajor。
-     * 直接 toInt() 截断会让 getLongVersionCode() 与真机不一致。
-     */
-    private fun applyVersionCode(info: PackageInfo) {
-        val long = record.versionCode
-        @Suppress("DEPRECATION")
-        info.versionCode = long.toInt()
-        runCatching { info.setLongVersionCode(long) }
-    }
-
     private fun buildSigningInfo(): SigningInfo? {
         return try {
             val signatures = signatures()
             if (signatures.isEmpty()) return null
-            val history = record.signingHistory.mapNotNull { encoded ->
-                runCatching { Signature(Base64.decode(encoded, Base64.NO_WRAP)) }.getOrNull()
-            }
+            val history = decodeSignatures(record.signingHistory)
             val ctor = SigningInfo::class.java.getDeclaredConstructor(
                 Int::class.javaPrimitiveType,
                 java.util.Collection::class.java,
@@ -490,15 +590,12 @@ private fun buildApplicationInfo(): ApplicationInfo {
         }
     }
 
-    fun signatures(): Array<Signature> {
-        return record.signatures.mapNotNull { encoded ->
-            try {
-                Signature(Base64.decode(encoded, Base64.NO_WRAP))
-            } catch (_: Throwable) {
-                null
-            }
-        }.toTypedArray()
-    }
+    fun signatures(): Array<Signature> = decodeSignatures(record.signatures).toTypedArray()
+
+    private fun decodeSignatures(encoded: List<String>): List<Signature> =
+        encoded.mapNotNull {
+            runCatching { Signature(Base64.decode(it, Base64.NO_WRAP)) }.getOrNull()
+        }
 
     /**
      * 按真机 PMS 的 flags 语义构造 PackageInfo。
@@ -508,15 +605,9 @@ private fun buildApplicationInfo(): ApplicationInfo {
      * 容器里如果不看 flags 一律塞满签名，等于主动告诉应用"我不是系统 PMS"。
      */
     fun packageInfoFor(flags: Int): PackageInfo {
-        val info = PackageInfo()
-        info.packageName = record.sourcePackage
-        info.versionName = record.versionName
-        applyVersionCode(info)
         // 对 Guest 暴露的是"真机视图"：安装路径指向真机安装位置。
         // metaData 挂在 ApplicationInfo 上，按 flags 决定是否携带。
-        info.applicationInfo = publicAppInfoFor(flags)
-        info.firstInstallTime = record.firstInstallTime.takeIf { it > 0 } ?: record.importedAt
-        info.lastUpdateTime = record.lastUpdateTime.takeIf { it > 0 } ?: record.updatedAt
+        val info = basePackageInfo(record, publicAppInfoFor(flags))
         if (flags and PackageManager.GET_SIGNATURES != 0) {
             @Suppress("DEPRECATION")
             info.signatures = signatures()

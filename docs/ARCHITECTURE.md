@@ -9,7 +9,9 @@
 ├───────────────────────────────────────────────────────────────┤
 │ container（容器内核）                                          │
 │  GuestImporter / GuestStore / ModuleStore / GuestLauncher      │
-│  GuestRuntime（ActivityThread、PMS、Context 钩子）             │
+│  GuestRuntime（ActivityThread/Service/Context 钩子装配）       │
+│  PackageManagerHooks（PMS 视图虚拟化）                         │
+│  GuestIdentity（设备身份与安装标识）                           │
 │  GuestSession（LoadedApk/Application/Resources/ClassLoader）   │
 ├───────────────────────────────────────────────────────────────┤
 │ xposed（Xposed 运行时）                                        │
@@ -22,6 +24,8 @@
 ```
 
 宿主进程（`io.vt.framework`）只负责 UI 和管理；Guest 只能在 `:g0` / `:g1` 容器进程运行，避免容器/PMS Hook 污染宿主界面。
+
+容器内核按职责拆分：`GuestRuntime` 负责 hook 装配与跨组件编排；`PackageManagerHooks` 单独承载 PMS 视图与 flags 语义；`GuestIdentity` 负责稳定设备身份、安装标识与 URL 改写；`GuestSession` 持有单个 Guest 的类加载、资源与组件状态。
 
 ## 2. 导入模型
 
