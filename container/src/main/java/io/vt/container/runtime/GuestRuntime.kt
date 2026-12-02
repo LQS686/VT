@@ -609,9 +609,10 @@ object GuestRuntime {
         // 所有 Guest 一视同仁：拒绝发生在 system_server（UID↔包名校验），
         // 与目标应用无关；此前只对红果启用导致抖音登录等输入框键盘唤起失败
         // （ImeTracker onFailed at PHASE_CLIENT_VIEW_SERVED → 视图永远 not served）。
-        val saved = ThreadLocal.withInitial {
-            ArrayDeque<Pair<android.view.inputmethod.EditorInfo, String>>()
-        }
+        val saved =
+            ThreadLocal.withInitial<ArrayDeque<Pair<android.view.inputmethod.EditorInfo, String>>> {
+                ArrayDeque()
+            }
         var hooks = 0
         for (className in listOf(
             "com.android.internal.inputmethod.IInputMethodManagerGlobalInvoker",
@@ -634,14 +635,14 @@ object GuestRuntime {
                                 val info = param.args.getOrNull(index)
                                     as? android.view.inputmethod.EditorInfo ?: return
                                 if (info.packageName != current.record.sourcePackage) return
-                                saved.get().addLast(info to info.packageName)
+                                saved.get()!!.addLast(info to info.packageName)
                                 info.packageName = hostPackage
                             }
 
                             override fun afterHookedMethod(param: MethodHookParam<*>) {
                                 val info = param.args.getOrNull(index)
                                     as? android.view.inputmethod.EditorInfo ?: return
-                                val queue = saved.get()
+                                val queue = saved.get()!!
                                 val pair = queue.lastOrNull() ?: return
                                 // 只恢复本回调真正改过的 EditorInfo；否则会把外层
                                 // 或其它方法的恢复项错误弹出，导致包名永久残留。
@@ -1139,53 +1140,92 @@ object GuestRuntime {
     }
 
     private fun hookStartActivity() {
-        val hook = object : XC_MethodHook() {
+        val single = object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam<*>) {
                 val current = session ?: return
                 val args = param.args
                 val intentIndex = args.indexOfFirst { it is Intent }
                 if (intentIndex < 0) return
                 val intent = args[intentIndex] as? Intent ?: return
-                if (current.isStubIntent(intent)) return
-                if (!current.isGuestTarget(intent)) return
-                val requestedClass = intent.component?.className
-                    ?: current.record.launcherActivity
-                    ?: return
-                val targetClass = current.resolveActivityClass(requestedClass) ?: return
-                if (!current.record.activities.containsKey(requestedClass) &&
-                    !current.record.activities.containsKey(targetClass)
-                ) {
-                    XposedLog.log("未声明的 guest Activity，使用默认配置: $targetClass")
-                }
                 val fromActivity = args.any { it is Activity }
-                val targetSlot = current.targetSlotForActivity(targetClass)
-                val stub = current.stubIntentFor(intent, requestedClass, fromActivity, targetSlot)
-                args[intentIndex] = stub
-                // ActivityTaskManager verifies that the attribution package belongs to the
-                // calling UID. Replace the guest context/package with the host identity.
-                val contextIndex = args.indexOfFirst { it is Context }
-                if (contextIndex >= 0 && args[contextIndex] !is Activity) {
-                    // Keep a Guest Activity as the result receiver. Its Context identity hooks
-                    // already report the host package; replacing it with the Application would
-                    // silently drop onActivityResult callbacks (e.g. login/captcha flows).
-                    args[contextIndex] = current.host
-                }
-                for (i in args.indices) {
-                    if (args[i] is String && args[i] == current.record.sourcePackage) {
-                        args[i] = current.host.packageName
-                    }
-                }
-                XposedLog.log(
-                    "startActivity 路由: ${current.record.sourcePackage}/$targetClass -> " +
-                        "${stub.component?.className}, process=" +
-                        "${current.activityProcessName(targetClass) ?: current.record.sourcePackage}, " +
-                        "slot=$targetSlot"
-                )
+                val routed = routeGuestIntent(current, intent, fromActivity) ?: return
+                args[intentIndex] = routed
+                patchStartActivityArgs(current, args)
             }
         }
         runCatching {
-            XposedBridge.hookAllMethods(Instrumentation::class.java, "execStartActivity", hook)
+            XposedBridge.hookAllMethods(Instrumentation::class.java, "execStartActivity", single)
         }.onFailure { XposedLog.log("hook execStartActivity failed: $it") }
+
+        // Activity.startActivities 走 execStartActivities(AsUser)，不经过 execStartActivity。
+        val multiple = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                val current = session ?: return
+                val args = param.args
+                val arrayIndex = args.indexOfFirst { it is Array<*> && it.any { item -> item is Intent } }
+                if (arrayIndex < 0) return
+                @Suppress("UNCHECKED_CAST")
+                val intents = args[arrayIndex] as? Array<Intent?> ?: return
+                val fromActivity = args.any { it is Activity }
+                var routed = false
+                for (i in intents.indices) {
+                    val original = intents[i] ?: continue
+                    val stub = routeGuestIntent(current, original, fromActivity) ?: continue
+                    intents[i] = stub
+                    routed = true
+                }
+                if (routed) patchStartActivityArgs(current, args)
+            }
+        }
+        for (name in listOf("execStartActivities", "execStartActivitiesAsUser")) {
+            runCatching {
+                XposedBridge.hookAllMethods(Instrumentation::class.java, name, multiple)
+            }.onFailure { XposedLog.log("hook $name failed: $it") }
+        }
+    }
+
+    private fun routeGuestIntent(
+        current: GuestSession,
+        intent: Intent,
+        fromActivity: Boolean
+    ): Intent? {
+        if (current.isStubIntent(intent)) return null
+        if (!current.isGuestTarget(intent)) return null
+        val requestedClass = intent.component?.className
+            ?: current.record.launcherActivity
+            ?: return null
+        val targetClass = current.resolveActivityClass(requestedClass) ?: return null
+        if (!current.record.activities.containsKey(requestedClass) &&
+            !current.record.activities.containsKey(targetClass)
+        ) {
+            XposedLog.log("未声明的 guest Activity，使用默认配置: $targetClass")
+        }
+        val targetSlot = current.targetSlotForActivity(targetClass)
+        val stub = current.stubIntentFor(intent, requestedClass, fromActivity, targetSlot)
+        XposedLog.log(
+            "startActivity 路由: ${current.record.sourcePackage}/$targetClass -> " +
+                "${stub.component?.className}, process=" +
+                "${current.activityProcessName(targetClass) ?: current.record.sourcePackage}, " +
+                "slot=$targetSlot"
+        )
+        return stub
+    }
+
+    private fun patchStartActivityArgs(current: GuestSession, args: Array<Any?>) {
+        // ActivityTaskManager verifies that the attribution package belongs to the
+        // calling UID. Replace the guest context/package with the host identity.
+        val contextIndex = args.indexOfFirst { it is Context }
+        if (contextIndex >= 0 && args[contextIndex] !is Activity) {
+            // Keep a Guest Activity as the result receiver. Its Context identity hooks
+            // already report the host package; replacing it with the Application would
+            // silently drop onActivityResult callbacks (e.g. login/captcha flows).
+            args[contextIndex] = current.host
+        }
+        for (i in args.indices) {
+            if (args[i] is String && args[i] == current.record.sourcePackage) {
+                args[i] = current.host.packageName
+            }
+        }
     }
 
     /**
@@ -3017,7 +3057,6 @@ object GuestRuntime {
                     f.isAccessible = true
                     f.get(service)
                 }.getOrNull() ?: continue
-                if (v == null) continue
                 val name = v.javaClass.name
                 if (name.contains("\$Stub\$Proxy") || name.contains("\$Proxy")) {
                     return v
@@ -3043,7 +3082,7 @@ object GuestRuntime {
         type == Char::class.javaPrimitiveType -> '\u0000'
         type == IntArray::class.java -> IntArray(0)
         type == LongArray::class.java -> LongArray(0)
-        type.isArray -> java.lang.reflect.Array.newInstance(type.componentType, 0)
+        type.isArray -> type.componentType?.let { java.lang.reflect.Array.newInstance(it, 0) }
         java.util.List::class.java.isAssignableFrom(type) -> emptyList<Any>()
         java.util.Set::class.java.isAssignableFrom(type) -> emptySet<Any>()
         else -> null

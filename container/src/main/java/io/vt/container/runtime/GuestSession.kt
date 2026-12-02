@@ -67,6 +67,7 @@ class GuestSession(
         const val EXTRA_GUEST_SERVICE_CLASS = "vt.guest.service.class"
         const val STUB_PACKAGE_PREFIX = "io.vt.container.stub.Stub"
         const val STUB_PACKAGE = "io.vt.container.stub"
+        private const val QUERY_GUARD_EXTRA = "vt.provider.queryGuard"
     }
 
     lateinit var classLoader: DexClassLoader
@@ -88,6 +89,13 @@ class GuestSession(
     private var staticReceiversInstalled = false
     private val providerTransports = HashMap<String, Any>()
     private val guestProviders = HashMap<String, ContentProvider>()
+    /** 同一线程上正在 query 的 Guest Provider，用于打断 SDK 自查询递归。 */
+    private val queryingProviders = ThreadLocal.withInitial<MutableSet<ContentProvider>> {
+        java.util.Collections.newSetFromMap(
+            java.util.IdentityHashMap<ContentProvider, Boolean>()
+        )
+    }
+    private val guardedProviderQueryClasses = HashSet<Class<*>>()
 
     private val guestServices = HashMap<String, GuestServiceInstance>()
     private val guestJobBindings = java.util.Collections.synchronizedMap(
@@ -841,6 +849,7 @@ class GuestSession(
                     multiprocess = stored.multiprocess
                 }
                 provider.attachInfo(context, info)
+                guardProviderQueryReentry(provider)
                 val transportMethod = ContentProvider::class.java.getDeclaredMethod("getIContentProvider")
                 transportMethod.isAccessible = true
                 val transport = transportMethod.invoke(provider)
@@ -880,9 +889,43 @@ class GuestSession(
 
     /**
      * 部分 SDK（实测抖音 TokenObjectProvider）会在自己的 query 里再次经 ContentResolver
-     * 查询同一 authority；本地 transport 直接回调同一 provider 时形成 lancet/twin 无限递归。
-     * 同一线程对同一 provider 的重入 query 返回 null，打断递归，外层查询继续。
+     * 查询同一 authority；本地 transport 直接回调同一 provider 时形成 lancet/twin 无限递归，
+     * `:push` 等子进程最终 StackOverflow。同一线程对同一 provider 的重入 query 返回 null，
+     * 打断递归，外层查询继续。
+     *
+     * 只挂具体 Provider 类上真正声明 query 的那一层，避免 `super.query()` 被误判为重入。
      */
+    private fun guardProviderQueryReentry(provider: ContentProvider) {
+        val declaring = generateSequence<Class<*>>(provider.javaClass) { it.superclass }
+            .firstOrNull { cls ->
+                cls != ContentProvider::class.java &&
+                    cls.declaredMethods.any { method ->
+                        method.name == "query" &&
+                            !java.lang.reflect.Modifier.isAbstract(method.modifiers)
+                    }
+            } ?: return
+        if (!guardedProviderQueryClasses.add(declaring)) return
+        val hook = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                val target = param.thisObject as? ContentProvider ?: return
+                if (!queryingProviders.get()!!.add(target)) {
+                    param.setResult(null)
+                } else {
+                    param.setObjectExtra(QUERY_GUARD_EXTRA, true)
+                }
+            }
+
+            override fun afterHookedMethod(param: MethodHookParam<*>) {
+                if (param.getObjectExtra(QUERY_GUARD_EXTRA) != true) return
+                (param.thisObject as? ContentProvider)?.let {
+                    queryingProviders.get()!!.remove(it)
+                }
+            }
+        }
+        runCatching { XposedBridge.hookAllMethods(declaring, "query", hook) }
+            .onFailure { XposedLog.log("provider query guard failed: ${declaring.name}: $it") }
+    }
+
     fun markReceiverRegistered(receiver: BroadcastReceiver, filter: android.content.IntentFilter?) {
         registeredReceivers.add(receiver)
         filter?.actionsIterator()?.forEach { action -> registeredActions.add(action) }
