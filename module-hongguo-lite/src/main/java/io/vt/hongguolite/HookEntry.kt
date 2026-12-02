@@ -45,9 +45,8 @@ class HookEntry : IXposedHookLoadPackage {
     private fun hookRouteBlocking() {
         val block = object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam<*>) {
-                val intent = param.args.firstOrNull { it is Intent } as? Intent ?: return
-                if (!BlockedIntent.matches(intent)) return
-                val route = intent.dataString ?: intent.component?.className.orEmpty()
+                val blocked = findBlockedIntent(param.args) ?: return
+                val route = blocked.dataString ?: blocked.component?.className.orEmpty()
                 if (BlockedIntent.markLogged(route)) {
                     XposedBridge.log("$TAG blocked route $route")
                     val activity = param.thisObject as? Activity
@@ -55,14 +54,52 @@ class HookEntry : IXposedHookLoadPackage {
                         Toast.makeText(activity, "红果精简：该入口已移除", Toast.LENGTH_SHORT).show()
                     }
                 }
-                param.result = null
+                // before 阶段必须 setResult 才会短路原方法；直接写 param.result
+                // 会让 startActivity 继续执行，入口实际上没有被拦截。
+                // startActivityIfNeeded 等返回 boolean，不能给 null（会拆箱 NPE）。
+                param.setResult(blockedResult(param.method))
             }
         }
-        for (name in listOf("startActivity", "startActivityForResult")) {
-            runCatching { XposedBridge.hookAllMethods(Activity::class.java, name, block) }
-            runCatching { XposedBridge.hookAllMethods(ContextWrapper::class.java, name, block) }
+        val methods = listOf(
+            "startActivity", "startActivityForResult",
+            "startActivityIfNeeded", "startActivities"
+        )
+        // Activity/ContextWrapper 覆盖应用自己持有的 Context；
+        // Application/Service 的 Context 实际走 ContextImpl，需要单独挂钩。
+        val targets = mutableListOf<Class<*>>()
+        targets.add(Activity::class.java)
+        targets.add(ContextWrapper::class.java)
+        runCatching { targets.add(Class.forName("android.app.ContextImpl")) }
+        for (target in targets) {
+            for (name in methods) {
+                runCatching { XposedBridge.hookAllMethods(target, name, block) }
+            }
         }
         XposedBridge.log("$TAG route blocking installed")
+    }
+
+    private fun findBlockedIntent(args: Array<Any?>?): Intent? {
+        if (args == null) return null
+        for (arg in args) {
+            when (arg) {
+                is Intent -> if (BlockedIntent.matches(arg)) return arg
+                is Array<*> -> for (item in arg) {
+                    if (item is Intent && BlockedIntent.matches(item)) return item
+                }
+            }
+        }
+        return null
+    }
+
+    /** 按被拦截方法的返回类型给默认值，避免 void/boolean 方法拆箱崩溃。 */
+    private fun blockedResult(method: java.lang.reflect.Member?): Any? {
+        val returnType = (method as? java.lang.reflect.Method)?.returnType ?: return null
+        return when (returnType) {
+            Boolean::class.javaPrimitiveType, Boolean::class.javaObjectType -> false
+            Int::class.javaPrimitiveType, Int::class.javaObjectType -> 0
+            Long::class.javaPrimitiveType, Long::class.javaObjectType -> 0L
+            else -> null
+        }
     }
 
     companion object {
@@ -85,21 +122,23 @@ private object BlockedIntent {
     }
 
     fun matches(intent: Intent): Boolean {
-        val text = buildString {
-            append(intent.dataString.orEmpty()).append(' ')
-            append(intent.component?.className.orEmpty()).append(' ')
-            append(intent.action.orEmpty()).append(' ')
-            val extras = intent.extras
-            if (extras != null) {
-                for (key in extras.keySet()) {
-                    append(key).append('=')
-                    append(runCatching { extras.get(key)?.toString() }.getOrNull().orEmpty())
-                    append(' ')
-                }
-            }
-        }.lowercase()
+        val text = runCatching { intentText(intent) }.getOrDefault("")
         return keys.any { text.contains(it) }
     }
+
+    private fun intentText(intent: Intent): String = buildString {
+        append(intent.dataString.orEmpty()).append(' ')
+        append(intent.component?.className.orEmpty()).append(' ')
+        append(intent.action.orEmpty()).append(' ')
+        val extras = intent.extras
+        if (extras != null) {
+            for (key in extras.keySet()) {
+                append(key).append('=')
+                append(runCatching { extras.get(key)?.toString() }.getOrNull().orEmpty())
+                append(' ')
+            }
+        }
+    }.lowercase(java.util.Locale.ROOT)
 }
 
 private object Scrubber {
@@ -164,8 +203,20 @@ private object Scrubber {
 
     private fun scrub(decor: View, state: State, timer: Boolean) {
         if (!decor.isAttachedToWindow) return
+        // 视图树遍历运行在主线程；任何越界/并发修改不能把宿主应用带崩，
+        // 失败时静默跳过本轮，下次全局布局会重新调度。
         val started = uptime()
         state.lastRun = started
+        try {
+            scrubOnce(decor, state, timer)
+        } catch (t: Throwable) {
+            XposedBridge.log("$TAG scrub skipped: $t")
+        } finally {
+            state.costMs += uptime() - started
+        }
+    }
+
+    private fun scrubOnce(decor: View, state: State, timer: Boolean) {
         var pendant = 0
         var tabs = 0
         var entries = 0
@@ -191,7 +242,6 @@ private object Scrubber {
             }
         }
         state.walks++
-        state.costMs += uptime() - started
         val changed = tabs > 0 || entries > 0 || pendant > 0
         if (changed) {
             state.idle = 0

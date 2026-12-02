@@ -138,7 +138,7 @@ probe_markers() {
 }
 
 echo "-- 启动 --"
-# 容器只有 g0/g1 两个槽；先停其他 Guest，避免槽位被占导致 launch failed。
+# 容器共 g0–g3 四个槽；先停其他 Guest，避免槽位被占导致 launch failed。
 ui_stop_other_guests "$PKG"
 # 官方安装包与 Guest 进程名相同；先停官方进程，避免 OCR/ps 把两者混淆。
 ui_shell am force-stop "$PKG" >/dev/null 2>&1 || true

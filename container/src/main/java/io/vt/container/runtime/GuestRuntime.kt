@@ -157,9 +157,9 @@ object GuestRuntime {
                 hookMetasecBundleVersion(it)
                 installBytedanceDiagnostics(it)
                 hookJobServiceBridge(it)
-                hookAwemeTelephonyRegistryAttribution(it)
-                hookAppOpsAttribution(it)
-                hookNetworkStatsAttribution(it)
+                hookAwemeTelephonyRegistryAttribution()
+                hookAppOpsAttribution()
+                hookNetworkStatsAttribution()
                 hookDeviceIdentity(it)
                 hookAppLogIdentity(it)
                 hookRpcCommonIds(it)
@@ -239,36 +239,16 @@ object GuestRuntime {
      * 运营商号码认证 SDK 注册监听失败后直接终止，表现为点"验证并登录"→"操作失败"
      * 且不产生任何网络请求。和其它系统服务一样，在 proxy 层把包名换回宿主。
      */
-    private fun hookAwemeTelephonyRegistryAttribution(current: GuestSession) {
+    private fun hookAwemeTelephonyRegistryAttribution() {
         val proxyClass = runCatching {
             Class.forName("com.android.internal.telephony.ITelephonyRegistry\$Stub\$Proxy")
         }.getOrNull() ?: run {
             XposedLog.log("telephony registry proxy missing")
             return
         }
-        val hook = object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam<*>) {
-                val cur = session ?: return
-                for (i in param.args.indices) {
-                    val value = param.args[i] ?: continue
-                    val rewritten = rewriteGuestArgument(value, cur)
-                    if (rewritten !== value) param.args[i] = rewritten
-                }
-            }
-        }
-        var hooks = 0
-        for (method in proxyClass.declaredMethods) {
-            hooks += runCatching { XposedBridge.hookMethod(method, hook); 1 }.getOrDefault(0)
-        }
-        XposedLog.log("telephony registry attribution hooks=$hooks")
+        hookBinderAttribution(proxyClass, "telephony registry")
     }
 
-    /**
-     * AppOpsManager 的 noteOp/startOp 会把 Guest 包名作为 callingPackage 传给
-     * IAppOpsService；服务端按 PMS 校验包归属，容器里必然抛
-     *   SecurityException: Specified package "<guest>" under uid <hostUid> but it is not
-     * 统一在 proxy 层改成宿主包名，覆盖所有 Guest（登录/账号/网络初始化常用）。
-     */
     /**
      * 统一改写 binder 参数中的 Guest 身份：旧接口用 String 包名，
      * Android 12+ 部分系统服务改用 AttributionSource。只替换 Guest 包名，
@@ -289,37 +269,66 @@ object GuestRuntime {
         return value
     }
 
-    private fun hookAppOpsAttribution(current: GuestSession) {
-        val proxyClass = runCatching {
-            Class.forName("com.android.internal.app.IAppOpsService\$Stub\$Proxy")
-        }.getOrNull() ?: return
+    /** 只改写本进程 Guest 包名的 binder 参数；返回是否发生过替换。 */
+    private fun rewriteGuestArguments(args: Array<Any?>, current: GuestSession): Boolean {
+        var changed = false
+        for (i in args.indices) {
+            val value = args[i] ?: continue
+            val rewritten = rewriteGuestArgument(value, current)
+            if (rewritten !== value) {
+                args[i] = rewritten
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    /**
+     * 系统服务按宿主 UID 校验包名归属时会拒绝 Guest 包名
+     * （`Package <guest> does not belong to <hostUid>`）。在 proxy 层统一替换成宿主。
+     */
+    private fun hookBinderAttribution(
+        proxyClass: Class<*>,
+        label: String,
+        logLimit: Int = 0,
+        filter: (java.lang.reflect.Method) -> Boolean = { true }
+    ) {
         val logged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         val hook = object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam<*>) {
-                val cur = session ?: return
-                var changed = false
-                for (i in param.args.indices) {
-                    val value = param.args[i] ?: continue
-                    val rewritten = rewriteGuestArgument(value, cur)
-                    if (rewritten !== value) {
-                        param.args[i] = rewritten
-                        changed = true
-                    }
-                }
+                val current = session ?: return
+                if (!rewriteGuestArguments(param.args, current) || logLimit <= 0) return
                 val name = param.method?.name.orEmpty()
-                if (changed && logged.size < 20 && logged.add(name)) {
-                    XposedLog.log("AppOps attribution rewritten: $name -> ${cur.host.packageName}")
+                if (logged.size < logLimit && logged.add(name)) {
+                    XposedLog.log("$label attribution rewritten: $name -> ${current.host.packageName}")
                 }
             }
         }
         var hooks = 0
         for (method in proxyClass.declaredMethods) {
-            if (method.parameterTypes.none { it == String::class.java } &&
-                method.parameterTypes.none { it.name == "android.content.AttributionSource" }
-            ) continue
-            hooks += runCatching { XposedBridge.hookMethod(method, hook); 1 }.getOrDefault(0)
+            if (!filter(method)) continue
+            hooks += runCatching {
+                XposedBridge.hookMethod(method, hook)
+                1
+            }.getOrDefault(0)
         }
-        XposedLog.log("AppOps attribution hooks=$hooks")
+        XposedLog.log("$label attribution hooks=$hooks")
+    }
+
+    private fun acceptsGuestIdentity(method: java.lang.reflect.Method): Boolean =
+        method.parameterTypes.any {
+            it == String::class.java || it.name == "android.content.AttributionSource"
+        }
+
+    /**
+     * AppOpsManager 的 noteOp/startOp 会把 Guest 包名作为 callingPackage 传给
+     * IAppOpsService；服务端按 PMS 校验包归属，容器里必然抛 SecurityException。
+     */
+    private fun hookAppOpsAttribution() {
+        val proxyClass = runCatching {
+            Class.forName("com.android.internal.app.IAppOpsService\$Stub\$Proxy")
+        }.getOrNull() ?: return
+        hookBinderAttribution(proxyClass, "AppOps", logLimit = 20, filter = ::acceptsGuestIdentity)
     }
 
     /**
@@ -327,37 +336,11 @@ object GuestRuntime {
      * INetworkStatsService，服务端按 PMS 校验归属；容器里 SDK 用它统计流量，
      * 被拒会产生 SecurityException。统一改写为宿主包名。
      */
-    private fun hookNetworkStatsAttribution(current: GuestSession) {
+    private fun hookNetworkStatsAttribution() {
         val proxyClass = runCatching {
             Class.forName("android.net.INetworkStatsService\$Stub\$Proxy")
         }.getOrNull() ?: return
-        val logged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-        val hook = object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam<*>) {
-                val cur = session ?: return
-                var changed = false
-                for (i in param.args.indices) {
-                    val value = param.args[i] ?: continue
-                    val rewritten = rewriteGuestArgument(value, cur)
-                    if (rewritten !== value) {
-                        param.args[i] = rewritten
-                        changed = true
-                    }
-                }
-                val name = param.method?.name.orEmpty()
-                if (changed && logged.size < 10 && logged.add(name)) {
-                    XposedLog.log("NetworkStats attribution rewritten: $name")
-                }
-            }
-        }
-        var hooks = 0
-        for (method in proxyClass.declaredMethods) {
-            if (method.parameterTypes.none { it == String::class.java } &&
-                method.parameterTypes.none { it.name == "android.content.AttributionSource" }
-            ) continue
-            hooks += runCatching { XposedBridge.hookMethod(method, hook); 1 }.getOrDefault(0)
-        }
-        XposedLog.log("NetworkStats attribution hooks=$hooks")
+        hookBinderAttribution(proxyClass, "NetworkStats", logLimit = 10, filter = ::acceptsGuestIdentity)
     }
 
     private fun hookDeviceIdentity(current: GuestSession) {
@@ -377,7 +360,10 @@ object GuestRuntime {
                 Class.forName("android.os.Build"), "getSerial",
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam<*>) {
-                        param.result = identity.serial
+                        // before 阶段必须走 setResult 才会短路原方法；直接赋值 result
+                        // 会让原方法继续执行并把结果覆盖回去（Hooker 只在 returnEarly
+                        // 为 true 时跳过 backup 调用）。
+                        param.setResult(identity.serial)
                     }
                 }
             )
@@ -388,7 +374,7 @@ object GuestRuntime {
         if (telephony != null) {
             val imeiHook = object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam<*>) {
-                    param.result = identity.imei.takeIf { it.isNotBlank() }
+                    param.setResult(identity.imei.takeIf { it.isNotBlank() })
                 }
             }
             for (name in listOf("getImei", "getDeviceId", "getMeid")) {
@@ -396,7 +382,7 @@ object GuestRuntime {
             }
             val emptyHook = object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam<*>) {
-                    param.result = ""
+                    param.setResult("")
                 }
             }
             for (name in listOf("getSubscriberId", "getSimSerialNumber")) {
@@ -408,7 +394,7 @@ object GuestRuntime {
                 Class.forName("android.net.wifi.WifiInfo"), "getMacAddress",
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam<*>) {
-                        param.result = identity.mac
+                        param.setResult(identity.mac)
                     }
                 }
             )
@@ -423,10 +409,10 @@ object GuestRuntime {
                         if (!networkInterface.name.startsWith("wlan")) return
                         val parts = identity.mac.split(":")
                         if (parts.size != 6) {
-                            param.result = null
+                            param.setResult(null)
                             return
                         }
-                        param.result = parts.map { it.toInt(16).toByte() }.toByteArray()
+                        param.setResult(parts.map { it.toInt(16).toByte() }.toByteArray())
                     }
                 }
             )
@@ -447,11 +433,13 @@ object GuestRuntime {
             val hook = object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam<*>) {
                     val name = param.method.name.lowercase(java.util.Locale.US)
-                    param.result = when {
-                        name.contains("vaid") -> identity.vaid.takeIf { it.isNotBlank() }
-                        name.contains("aaid") -> identity.aaid.takeIf { it.isNotBlank() }
-                        else -> identity.oaid.takeIf { it.isNotBlank() }
-                    }
+                    param.setResult(
+                        when {
+                            name.contains("vaid") -> identity.vaid.takeIf { it.isNotBlank() }
+                            name.contains("aaid") -> identity.aaid.takeIf { it.isNotBlank() }
+                            else -> identity.oaid.takeIf { it.isNotBlank() }
+                        }
+                    )
                 }
             }
             val methods = ArrayList<java.lang.reflect.Method>()
@@ -509,7 +497,7 @@ object GuestRuntime {
                         method,
                         object : XC_MethodHook() {
                             override fun beforeHookedMethod(param: MethodHookParam<*>) {
-                                param.result = value
+                                param.setResult(value)
                                 if (seen.size < 8 && seen.add(name)) {
                                     XposedLog.log("VT-APPID $name -> $value")
                                 }
@@ -653,8 +641,13 @@ object GuestRuntime {
                             override fun afterHookedMethod(param: MethodHookParam<*>) {
                                 val info = param.args.getOrNull(index)
                                     as? android.view.inputmethod.EditorInfo ?: return
-                                val pair = saved.get().removeLastOrNull() ?: return
-                                if (pair.first === info) info.packageName = pair.second
+                                val queue = saved.get()
+                                val pair = queue.lastOrNull() ?: return
+                                // 只恢复本回调真正改过的 EditorInfo；否则会把外层
+                                // 或其它方法的恢复项错误弹出，导致包名永久残留。
+                                if (pair.first !== info) return
+                                queue.removeLast()
+                                info.packageName = pair.second
                             }
                         }
                     )
@@ -930,7 +923,7 @@ object GuestRuntime {
                 val bundle = param.thisObject as? android.os.BaseBundle ?: return
                 val value = runCatching { bundle.get("SS_VERSION_NAME") }.getOrNull()
                 if (value is String) return
-                param.result = current.record.versionName
+                param.setResult(current.record.versionName)
                 if (!logged) {
                     logged = true
                     XposedLog.log(
@@ -942,7 +935,15 @@ object GuestRuntime {
         }
         val n = runCatching { XposedBridge.hookAllMethods(baseBundle, "getString", hook).size }
             .getOrDefault(0)
-        XposedLog.log("metasec version-name shim installed=$n")
+        // 部分版本 Bundle 自己覆写了 getString（静态分派到 Bundle 而非 BaseBundle），
+        // 一并挂钩，避免 shim 只装不上。
+        val bundle = runCatching {
+            Class.forName("android.os.Bundle", false, current.classLoader)
+        }.getOrNull()
+        val extra = bundle?.let {
+            runCatching { XposedBridge.hookAllMethods(it, "getString", hook).size }.getOrDefault(0)
+        } ?: 0
+        XposedLog.log("metasec version-name shim installed=${n + extra}")
     }
 
     /**
@@ -2078,7 +2079,7 @@ object GuestRuntime {
                 if (logged.size < 20 && logged.add(authority)) {
                     XposedLog.log("Guest provider notify swallowed: $authority")
                 }
-                param.result = null
+                param.setResult(null)
             }
         }
         runCatching { XposedBridge.hookAllMethods(ContentResolver::class.java, "notifyChange", hook) }

@@ -161,8 +161,8 @@ class HookEntry : IXposedHookLoadPackage {
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam<*>) {
                         // 110 响应已由 NetReqUtil 记录；跳过客户端的盗版提示/安全模式跳转，
-                        // 不修改响应，也不伪造签名。
-                        param.result = null
+                        // 不修改响应，也不伪造签名。before 阶段必须 setResult 才会短路。
+                        param.setResult(null)
                         if (seenNet.add("assert|${System.currentTimeMillis() / 5000}")) {
                             XposedBridge.log("VT-NET assertIllegalAccess skipped")
                         }
@@ -508,7 +508,7 @@ class HookEntry : IXposedHookLoadPackage {
                     val id = param.args.filterIsInstance<Int>().firstOrNull() ?: return
                     // string/cs9: 当前版本不安全，请到正规应用市场下载
                     if (id == 0x7f06130f) {
-                        param.result = null
+                        param.setResult(null)
                         XposedBridge.log("VT-TOAST suppressed 0x7f06130f 当前版本不安全")
                     }
                 }
@@ -541,7 +541,7 @@ class HookEntry : IXposedHookLoadPackage {
                             it.contains("不安全") || it.contains("安全校验失败")
                         }
                         if (hit != null) {
-                            param.result = null
+                            param.setResult(null)
                             XposedBridge.log("VT-TOAST suppressed view: ${hit.take(48)}")
                         }
                     }

@@ -416,7 +416,7 @@ ui_guest_running() {
 }
 
 ui_stop_other_guests() {
-    # 容器只有 g0/g1 两个槽；测试某一应用前先停其他 Guest，避免“两个容器进程都在运行其他应用”。
+    # 容器共 g0–g3 四个槽；测试某一应用前先停其他 Guest，避免多个 Guest 争用槽位。
     local keep="$1" p
     for p in com.phoenix.read com.dragon.read com.ss.android.ugc.aweme; do
         [ "$p" = "$keep" ] && continue
