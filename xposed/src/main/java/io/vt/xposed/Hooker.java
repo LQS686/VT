@@ -5,11 +5,7 @@ import java.lang.reflect.Executable;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.Comparator;
-import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import de.robv.android.xposed.XC_MethodHook;
@@ -23,6 +19,8 @@ public final class Hooker {
     private final Executable target;
     private final boolean isStatic;
     private final boolean isConstructor;
+    private static final XC_MethodHook[] NO_CALLBACKS = new XC_MethodHook[0];
+    // 按 priority 降序维护顺序，分发时不再每次排序/拷贝。
     private final CopyOnWriteArrayList<XC_MethodHook> callbacks = new CopyOnWriteArrayList<>();
     private volatile Method backup;
     private final ThreadLocal<Integer> callbackDepth = ThreadLocal.withInitial(() -> 0);
@@ -69,7 +67,14 @@ public final class Hooker {
     }
 
     public void addCallback(XC_MethodHook callback) {
-        callbacks.addIfAbsent(callback);
+        synchronized (callbacks) {
+            if (callbacks.contains(callback)) return;
+            int index = 0;
+            while (index < callbacks.size() && callbacks.get(index).priority >= callback.priority) {
+                index++;
+            }
+            callbacks.add(index, callback);
+        }
     }
 
     public void removeCallback(XC_MethodHook callback) {
@@ -119,28 +124,21 @@ public final class Hooker {
             param.args = Arrays.copyOfRange(rawArgs, 1, rawArgs.length);
         }
 
-        List<XC_MethodHook> snapshot = new ArrayList<>(callbacks);
-        Collections.sort(snapshot, new Comparator<XC_MethodHook>() {
-            @Override
-            public int compare(XC_MethodHook a, XC_MethodHook b) {
-                return Integer.compare(b.priority, a.priority);
-            }
-        });
-
+        int count = callbacks.size();
         int beforeCount = 0;
-        for (XC_MethodHook callback : snapshot) {
-            beforeCount++;
-            try {
-                callback.callBeforeHookedMethod(param);
-            } catch (Throwable t) {
-                XposedLog.log("beforeHookedMethod failed for " + target + ": " + t);
-                param.result = null;
-                param.throwable = null;
-                param.returnEarly = false;
-                continue;
-            }
-            if (param.returnEarly) {
-                break;
+        XC_MethodHook single = null;
+        XC_MethodHook[] snapshot = null;
+        if (count == 1) {
+            // 单回调是最常见情形：直接按索引取，避免每次调用新建 List/排序/迭代器。
+            beforeCount = 1;
+            single = callbacks.get(0);
+            runBefore(single, param);
+        } else if (count > 1) {
+            snapshot = callbacks.toArray(NO_CALLBACKS);
+            for (XC_MethodHook callback : snapshot) {
+                beforeCount++;
+                runBefore(callback, param);
+                if (param.returnEarly) break;
             }
         }
 
@@ -157,16 +155,11 @@ public final class Hooker {
             }
         }
 
-        for (int i = Math.min(beforeCount, snapshot.size()) - 1; i >= 0; i--) {
-            XC_MethodHook callback = snapshot.get(i);
-            Object lastResult = param.result;
-            Throwable lastThrowable = param.throwable;
-            try {
-                callback.callAfterHookedMethod(param);
-            } catch (Throwable t) {
-                XposedLog.log("afterHookedMethod failed for " + target + ": " + t);
-                param.result = lastResult;
-                param.throwable = lastThrowable;
+        if (single != null) {
+            runAfter(single, param);
+        } else if (snapshot != null) {
+            for (int i = Math.min(beforeCount, snapshot.length) - 1; i >= 0; i--) {
+                runAfter(snapshot[i], param);
             }
         }
 
@@ -186,18 +179,35 @@ public final class Hooker {
         }
     }
 
+    private void runBefore(XC_MethodHook callback, XC_MethodHook.MethodHookParam<Executable> param) {
+        try {
+            callback.callBeforeHookedMethod(param);
+        } catch (Throwable t) {
+            XposedLog.log("beforeHookedMethod failed for " + target + ": " + t);
+            param.result = null;
+            param.throwable = null;
+            param.returnEarly = false;
+        }
+    }
+
+    private void runAfter(XC_MethodHook callback, XC_MethodHook.MethodHookParam<Executable> param) {
+        Object lastResult = param.result;
+        Throwable lastThrowable = param.throwable;
+        try {
+            callback.callAfterHookedMethod(param);
+        } catch (Throwable t) {
+            XposedLog.log("afterHookedMethod failed for " + target + ": " + t);
+            param.result = lastResult;
+            param.throwable = lastThrowable;
+        }
+    }
+
     public Object invokeBackup(Object thisObject, Object[] args) throws Throwable {
         Method method = backup;
         if (method == null) {
             return invokeDirect(thisObject, args);
         }
         int expected = method.getParameterCount();
-        Object[] full = args;
-        if (!isStatic) {
-            full = new Object[args.length + 1];
-            full[0] = thisObject;
-            System.arraycopy(args, 0, full, 1, args.length);
-        }
         if (!isStatic) {
             // LSPlant's backup Method is a clone of the original ArtMethod: reflection may
             // report it as static even though it must be invoked with the original receiver.
@@ -208,6 +218,9 @@ public final class Hooker {
                     XposedLog.log("backup receiver invoke failed, retrying: " + first);
                 }
             }
+            Object[] full = new Object[args.length + 1];
+            full[0] = thisObject;
+            System.arraycopy(args, 0, full, 1, args.length);
             if (full.length == expected) {
                 try {
                     return method.invoke(null, full);
@@ -219,14 +232,11 @@ public final class Hooker {
             throw new IllegalArgumentException("backup instance arity " + expected
                     + " full=" + full.length + " args=" + args.length);
         }
-        if (full.length == expected) {
-            return method.invoke(null, full);
-        }
         if (args.length == expected) {
             return method.invoke(null, args);
         }
         throw new IllegalArgumentException("backup static arity " + expected
-                + " full=" + full.length + " args=" + args.length);
+                + " args=" + args.length);
     }
 
     private Object invokeDirect(Object thisObject, Object[] args) throws Throwable {

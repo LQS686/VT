@@ -16,7 +16,7 @@
 ## 使用
 
 安装框架 + 示例模块 + 示例 Guest → 打开 VT（首次启动会申请通知权限）→ 导入示例 Guest →
-详情勾选示例模块 → 启动。
+在「模块」页导入示例模块 → 详情勾选示例模块 → 启动。
 
 示例 Guest 会显示：
 `providerReady=true, queryCount=1, serviceStarted=true, ... native=native-ok, bound=true, boundResult=pong-from-guest-service, meta=meta-ok, signers=1`。

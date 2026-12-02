@@ -1,6 +1,7 @@
 package io.vt.sampleapp
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
 import android.os.Process
 import android.util.Log
@@ -29,5 +30,6 @@ class RemoteActivity : Activity() {
         })
         setContentView(layout)
         Log.i("VTSample", "RemoteActivity opened pid=${Process.myPid()}")
+        sendBroadcast(Intent("io.vt.sampleapp.REMOTE_STATIC"))
     }
 }

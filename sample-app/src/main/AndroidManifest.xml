@@ -17,6 +17,7 @@
         </activity>
         <activity android:name=".SecondActivity" android:exported="false" />
         <activity android:name=".ResultActivity" android:exported="false" />
+        <activity android:name=".JobTestActivity" android:exported="false" />
         <activity
             android:name=".RemoteActivity"
             android:exported="false"
@@ -27,12 +28,24 @@
             android:exported="false" />
         <service android:name=".SampleService" android:exported="false" />
         <service
+            android:name=".SampleJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service
             android:name=".SampleRemoteService"
             android:exported="false"
             android:process=":remote" />
         <receiver android:name=".SampleStaticReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="io.vt.sampleapp.STATIC" />
+            </intent-filter>
+        </receiver>
+        <receiver
+            android:name=".SampleRemoteReceiver"
+            android:exported="false"
+            android:process=":remote">
+            <intent-filter>
+                <action android:name="io.vt.sampleapp.REMOTE_STATIC" />
             </intent-filter>
         </receiver>
     </application>

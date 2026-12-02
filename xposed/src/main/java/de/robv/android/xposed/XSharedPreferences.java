@@ -24,6 +24,11 @@ public class XSharedPreferences implements SharedPreferences {
     private static volatile File mirrorBase;
     private static final Set<String> MISSING_LOGGED =
             Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    private static final Set<String> BLOCKED_LOGGED =
+            Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
+    /** Container-owned roots a File-based instance is allowed to read directly. */
+    private static final Set<String> ALLOWED_ROOTS =
+            Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
 
     private final String packageName;
     private final String prefFileName;
@@ -53,11 +58,33 @@ public class XSharedPreferences implements SharedPreferences {
     /** Must be called by the runtime with a container-wide preferences mirror directory. */
     public static void setMirrorBase(File dir) {
         mirrorBase = dir;
+        addAllowedRoot(dir);
+    }
+
+    /**
+     * Registers a container-owned data directory (e.g. the current Guest sandbox).
+     * File-based reads outside these roots are never served from the host filesystem.
+     */
+    public static void addAllowedRoot(File dir) {
+        if (dir == null) return;
+        String path = canonicalPath(dir);
+        if (path != null) ALLOWED_ROOTS.add(path);
     }
 
     private File resolveFile() {
         if (directFile != null) {
-            return directFile;
+            if (isUnderAllowedRoot(directFile)) {
+                return directFile;
+            }
+            // Modules sometimes hardcode /data/data/<module>/shared_prefs/... .
+            // Serve the container mirror instead of the host module's private data.
+            File mirrored = mirrorForRealPrefPath(directFile);
+            if (mirrored != null) {
+                logBlocked(directFile, "mapped to container mirror");
+                return mirrored;
+            }
+            logBlocked(directFile, "denied (outside container roots)");
+            return new File("/__vt_xsp_blocked__", prefFileName == null ? "blocked.xml" : prefFileName);
         }
         File base = mirrorBase;
         if (base != null && packageName != null) {
@@ -65,6 +92,52 @@ public class XSharedPreferences implements SharedPreferences {
         }
         return packageName == null ? null
                 : new File("/data/data/" + packageName + "/shared_prefs/" + prefFileName + ".xml");
+    }
+
+    private static boolean isUnderAllowedRoot(File file) {
+        String path = canonicalPath(file);
+        if (path == null) return false;
+        for (String root : ALLOWED_ROOTS) {
+            if (path.equals(root) || path.startsWith(root + File.separator)) return true;
+        }
+        return false;
+    }
+
+    private static String canonicalPath(File file) {
+        try {
+            return file.getCanonicalPath();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Maps /data/(data|user/0|user_de/0)/&lt;pkg&gt;/shared_prefs/&lt;name&gt; to the container mirror. */
+    private static File mirrorForRealPrefPath(File file) {
+        File base = mirrorBase;
+        if (base == null) return null;
+        String path = file.getAbsolutePath().replace('\\', '/');
+        String[] roots = {"/data/data/", "/data/user/0/", "/data/user_de/0/"};
+        for (String root : roots) {
+            if (!path.startsWith(root)) continue;
+            String rest = path.substring(root.length());
+            int slash = rest.indexOf('/');
+            if (slash <= 0) return null;
+            String pkg = rest.substring(0, slash);
+            String tail = rest.substring(slash + 1);
+            if (!tail.startsWith("shared_prefs/")) return null;
+            String name = tail.substring("shared_prefs/".length());
+            if (name.isEmpty() || name.indexOf('/') >= 0) return null;
+            return new File(new File(base, pkg), name);
+        }
+        return null;
+    }
+
+    private static void logBlocked(File file, String reason) {
+        if (BLOCKED_LOGGED.size() >= 100) return;
+        String path = file.getAbsolutePath();
+        if (BLOCKED_LOGGED.add(path)) {
+            io.vt.xposed.XposedLog.log("[XSharedPreferences] " + path + " " + reason);
+        }
     }
 
     public synchronized void startLoad() {

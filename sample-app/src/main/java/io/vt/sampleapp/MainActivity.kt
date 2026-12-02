@@ -1,6 +1,7 @@
 package io.vt.sampleapp
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.Intent
 import android.os.Bundle
 import android.content.BroadcastReceiver
@@ -68,6 +69,7 @@ class MainActivity : Activity() {
             registerReceiver(receiver, IntentFilter("io.vt.sampleapp.PING"))
             sendBroadcast(Intent("io.vt.sampleapp.PING"))
             sendBroadcast(Intent("io.vt.sampleapp.STATIC"))
+            sendBroadcast(Intent("io.vt.sampleapp.REMOTE_STATIC"))
             "registered"
         } catch (t: Throwable) {
             Log.e("VTSample", "broadcast failed", t)
@@ -197,11 +199,34 @@ class MainActivity : Activity() {
         return "PM自检 ${if (failed == 0) "全部通过" else "$failed 项失败"}（共 ${all.size} 项）"
     }
 
+    private fun probeActivityManagerView() {
+        val manager = getSystemService(ActivityManager::class.java) ?: return
+        val services = runCatching {
+            manager.getRunningServices(50).map {
+                "${it.service.flattenToShortString()}|pid=${it.pid}|proc=${it.process}|fg=${it.foreground}"
+            }
+        }.getOrElse { listOf("err=$it") }
+        val tasks = runCatching {
+            manager.getRunningTasks(10)?.map {
+                "base=${it.baseActivity?.flattenToShortString()}|top=${it.topActivity?.flattenToShortString()}|" +
+                    "pkg=${it.baseIntent?.component?.packageName}"
+            }
+        }.getOrElse { listOf("err=$it") }
+        val appTasks = runCatching {
+            manager.appTasks.map {
+                val info = it.taskInfo
+                "${info.baseActivity?.flattenToShortString()}|pkg=${info.baseIntent?.component?.packageName}"
+            }
+        }.getOrElse { listOf("err=$it") }
+        Log.i("VTSampleAM", "services=$services tasks=$tasks appTasks=$appTasks")
+    }
+
     override fun onResume() {
         super.onResume()
         findViewById<TextView>(R.id.open_count).text = SampleApp.openCountText() +
             "，数据目录启动次数：${SampleApp.launchCount}" +
             "，版本：${packageManager.getPackageInfo(packageName, 0).versionName}"
+        probeActivityManagerView()
         val providerQuery = try {
             contentResolver.query(
                 Uri.parse("content://io.vt.sampleapp.provider/ping"), null, null, null, null
@@ -243,6 +268,7 @@ class MainActivity : Activity() {
             registerReceiver(receiver, IntentFilter("io.vt.sampleapp.PING"))
             sendBroadcast(Intent("io.vt.sampleapp.PING"))
             sendBroadcast(Intent("io.vt.sampleapp.STATIC"))
+            sendBroadcast(Intent("io.vt.sampleapp.REMOTE_STATIC"))
             "registered"
         } catch (t: Throwable) {
             Log.e("VTSample", "broadcast failed", t)

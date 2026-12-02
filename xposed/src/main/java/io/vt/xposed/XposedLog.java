@@ -2,6 +2,7 @@ package io.vt.xposed;
 
 import android.util.Log;
 
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
@@ -19,7 +20,10 @@ public final class XposedLog {
     private static final int MAX_ENTRIES = 800;
     private static final Deque<String> RING = new ArrayDeque<>();
     private static final SimpleDateFormat TIME = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
+    private static final Object FILE_LOCK = new Object();
     private static volatile File logFile;
+    private static BufferedWriter writer;
+    private static File writerFile;
 
     private XposedLog() {
     }
@@ -29,7 +33,10 @@ public final class XposedLog {
             //noinspection ResultOfMethodCallIgnored
             dir.mkdirs();
         }
-        logFile = dir == null ? null : new File(dir, "xposed.log");
+        synchronized (FILE_LOCK) {
+            closeWriterLocked();
+            logFile = dir == null ? null : new File(dir, "xposed.log");
+        }
     }
 
     public static void log(String message) {
@@ -43,8 +50,15 @@ public final class XposedLog {
         }
         File file = logFile;
         if (file != null) {
+            writeToFile(file, line);
+        }
+    }
+
+    private static void writeToFile(File file, String line) {
+        synchronized (FILE_LOCK) {
             try {
                 if (file.length() > 4L * 1024 * 1024) {
+                    closeWriterLocked();
                     File old = new File(file.getParentFile(), "xposed.log.1");
                     if (old.exists() && !old.delete()) {
                         // Keep writing to the current file rather than losing the new entry.
@@ -52,12 +66,30 @@ public final class XposedLog {
                     //noinspection ResultOfMethodCallIgnored
                     file.renameTo(old);
                 }
-                try (FileWriter writer = new FileWriter(file, true)) {
-                    writer.write(line);
-                    writer.write('\n');
+                // 启动期日志很多，逐条 open/close 会成为主线程负担；保持一个
+                // 打开中的 writer，每行 flush 以保留崩溃现场。
+                if (writer == null || !file.equals(writerFile)) {
+                    closeWriterLocked();
+                    writerFile = file;
+                    writer = new BufferedWriter(new FileWriter(file, true));
                 }
+                writer.write(line);
+                writer.write('\n');
+                writer.flush();
+            } catch (IOException ignored) {
+                closeWriterLocked();
+            }
+        }
+    }
+
+    private static void closeWriterLocked() {
+        if (writer != null) {
+            try {
+                writer.close();
             } catch (IOException ignored) {
             }
+            writer = null;
+            writerFile = null;
         }
     }
 

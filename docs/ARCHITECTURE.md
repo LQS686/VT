@@ -27,6 +27,8 @@
 
 容器内核按职责拆分：`GuestRuntime` 负责 hook 装配与跨组件编排；`PackageManagerHooks` 单独承载 PMS 视图与 flags 语义；`GuestIdentity` 负责稳定设备身份、安装标识与 URL 改写；`GuestSession` 持有单个 Guest 的类加载、资源与组件状态。
 
+模块数据隔离：模块配置只来自容器内模块 Guest，经 `files/module_prefs` 镜像给目标 Guest；`XSharedPreferences(File)` 只允许容器数据根与镜像根，宿主机模块数据及任意宿主路径不可读。模块设置 UI 的 `/sdcard` 映射到容器 `external/public`，且只有模块界面获得 legacy 存储权限的虚拟授予。
+
 ## 2. 导入模型
 
 ### 2.1 数据布局
@@ -34,7 +36,8 @@
 ```
 files/
   vt_guests.json                      # GuestRecord 列表
-  vt_modules.json                     # 已识别 Xposed 模块
+  vt_modules.json                     # 已导入 Xposed 模块列表（未导入候选不落库）
+  modules/<pkg>.apk                   # 导入后的模块 APK 只读副本
   logs/xposed.log                     # 宿主与所有 guest 进程共享日志
   module_prefs/<module>/               # XSharedPreferences 镜像（只读）
   guests/<guestId>/
@@ -113,6 +116,7 @@ flags     = NEW_TASK
 模块的 `handleLoadPackage` 先于 **启动 Activity 的构造方法** 与 Guest `Application` 创建执行，构造方法 Hook 可以命中首个 Activity；
 Guest 的 `LoadedApk`/`ApplicationInfo` 已在 `ensureSession()` 中准备好，模块可用 Guest ClassLoader 查找类。
 `Instrumentation.callApplicationOnCreate()` 仍保留一次 `loadModulesOnce(app)` 调用作为兜底（已加载则直接返回）。
+只有 `ModuleStore` 中已导入的模块（`files/modules/<pkg>.apk` 只读副本）会被加载；未导入模块即使残留在应用启用列表里也不会回退到真机安装 APK。模块配置 Guest 不进入应用列表，统一在「模块」页管理。
 
 ## 4. 容器钩子清单
 
@@ -141,7 +145,7 @@ Guest 的 `LoadedApk`/`ApplicationInfo` 已在 `ensureSession()` 中准备好，
 | `LocaleManager.get/setApplicationLocales` | Guest 内返回空 LocaleList / no-op，规避系统权限校验 |
 | `PendingIntent.getActivity/getActivities/getBroadcast/getService/getForegroundService` | 用宿主 Context 创建；Activity 目标改写为占位 Activity + 原始 Intent |
 | `MediaSessionManager.createSession` | 调用前把管理器 `mContext` 替换为宿主，使 SessionManagerService 校验通过 |
-| `JobScheduler` / `JobSchedulerImpl` | 返回成功的空实现，WorkManager 启动链路可通过 |
+| `JobScheduler` / `JobSchedulerImpl` | 镜像为宿主 JobScheduler + StubJobService，保留常用约束与周期语义 |
 | `Activity.requestPermissions` / `shouldShowRequestPermissionRationale` | 按宿主真实授权回调 Guest，避免 guest 包名的权限弹窗校验 |
 
 ## 4.1 组件虚拟化（Provider / Service / Broadcast / Native）
@@ -165,7 +169,8 @@ Guest 的 `LoadedApk`/`ApplicationInfo` 已在 `ensureSession()` 中准备好，
 - **PendingIntent**：创建时 Context 替换为宿主，避免 `getIntentSender` 拒绝；Activity 目标改写为宿主占位 Activity
   并携带原始 Intent，广播/Service 目标保留 Guest 组件（系统投递时因包未安装会被丢弃）；
 - **MediaSession**：`MediaSessionManager.createSession` 前把 `mContext` 换成宿主，Session 注册在宿主包下；
-- **JobScheduler**：`JobSchedulerImpl` 的 schedule/enqueue/cancel/查询返回成功空值；WorkManager 初始化不再中断，
+- **JobScheduler**：Guest 任务写入宿主 JobScheduler（StubJobService0/1），`cancel/查询` 按 Guest 视图映射；
+  extras/常用约束/周期保留，expedited/trigger-URI 等近似为普通任务；WorkManager 初始化不再中断，
   但任务不会真正执行。这是启动兼容层，不是完整调度实现；
 - **日志**：`XposedLog` 按 4 MB 轮转为 `xposed.log.1`，避免长期运行写满磁盘；不再按每次
   `getContentResolver` 打印日志。
@@ -259,7 +264,9 @@ Telegram 等应用在 Activity 构造函数里访问 `ApplicationLoader.applicat
 1. 导入时保存真实安装路径（`sourceDir`、split、`nativeLibraryDir`）、安装/更新时间、安装器；
    `ApplicationInfo` 与 `Context.getPackageCodePath/getPackageResourcePath` 返回真实路径；
 2. `setArgV0` + 写 `/proc/self/comm` 让 `ps`/`/proc` 看到 Guest 进程名；
-3. `getRunningAppProcesses` 把宿主进程条目替换为 Guest 进程；
+3. `getRunningAppProcesses` 把宿主进程条目替换为 Guest 进程；`getRunningTasks/getAppTasks`
+   只返回 Guest 自己的 task 并改写 base/top 组件；`getAppTasks` 以宿主身份查询后再过滤
+   （Guest 包名直接调用会被 AMS 以包归属拒绝）；
 4. Guest 的 `PackageManager` 视图中隐藏 `io.vt.framework`；查询宿主包抛 `NameNotFoundException`；
    `getPackagesForUid(myUid)`/`getNamesForUid` 只返回 Guest 包；
 5. `Toast$TN` 使用宿主身份，宿主允许 cleartext（字节系部分 CDN 走 HTTP）。
@@ -312,7 +319,7 @@ Release ART 的 `libart.so` 通常没有 `.symtab`，只有压缩的 `.gnu_debug
 ## 6. 进程与并发
 
 - 每个 `:gN` 进程一次只承载一个 Guest；`GuestRuntime.session` 是进程级单例。
-- 槽位选择：`ActivityManager.getRunningAppProcesses()` 检查 `io.vt.framework:g0/g1`；同 Guest 复用，不同 Guest 占用另一个槽；两槽都忙则拒绝。
+- 槽位选择：`SlotRegistry` 每槽文件登记 Guest/进程/pid（`/proc` 校验存活、`createNewFile` 原子预留）；同 Guest 同进程复用，否则分配空闲槽；4 槽都忙则拒绝（子进程退回本进程）。
 - 停止：显式广播到对应槽的 `ControlReceiverN`，Receiver 结束该进程；宿主清理槽位记录。
 - Guest 内切换 App（不同 import）会拒绝并记录，避免一个进程混载两个 Guest 的 ClassLoader/模块。
 

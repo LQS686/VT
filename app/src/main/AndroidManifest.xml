@@ -96,5 +96,65 @@
             android:exported="false" android:process=":g0" />
         <service android:name="io.vt.container.stub.StubGuestService1"
             android:exported="false" android:process=":g1" />
+        <service android:name="io.vt.container.stub.BroadcastRelayService0"
+            android:exported="false" android:process=":g0" />
+        <service android:name="io.vt.container.stub.BroadcastRelayService1"
+            android:exported="false" android:process=":g1" />
+        <service android:name="io.vt.container.stub.StubJobService0"
+            android:exported="false" android:process=":g0"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <service android:name="io.vt.container.stub.StubJobService1"
+            android:exported="false" android:process=":g1"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <activity android:name="io.vt.container.stub.StubStandard2" android:exported="false"
+            android:process=":g2" android:launchMode="standard"
+            android:taskAffinity="${applicationId}.guest2" android:theme="@style/Theme.VT.Stub"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|smallestScreenSize|uiMode|fontScale|locale|layoutDirection|density" />
+        <activity android:name="io.vt.container.stub.StubSingleTop2" android:exported="false"
+            android:process=":g2" android:launchMode="singleTop"
+            android:taskAffinity="${applicationId}.guest2" android:theme="@style/Theme.VT.Stub"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|smallestScreenSize|uiMode|fontScale|locale|layoutDirection|density" />
+        <activity android:name="io.vt.container.stub.StubSingleTask2" android:exported="false"
+            android:process=":g2" android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.guest2" android:theme="@style/Theme.VT.Stub"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|smallestScreenSize|uiMode|fontScale|locale|layoutDirection|density" />
+        <activity android:name="io.vt.container.stub.StubSingleInstance2" android:exported="false"
+            android:process=":g2" android:launchMode="singleInstance"
+            android:taskAffinity="${applicationId}.guest2" android:theme="@style/Theme.VT.Stub"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|smallestScreenSize|uiMode|fontScale|locale|layoutDirection|density" />
+        <receiver android:name="io.vt.container.runtime.ControlReceiver2"
+            android:exported="false" android:process=":g2" />
+        <service android:name="io.vt.container.stub.StubGuestService2"
+            android:exported="false" android:process=":g2" />
+        <service android:name="io.vt.container.stub.BroadcastRelayService2"
+            android:exported="false" android:process=":g2" />
+        <service android:name="io.vt.container.stub.StubJobService2"
+            android:exported="false" android:process=":g2"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <activity android:name="io.vt.container.stub.StubStandard3" android:exported="false"
+            android:process=":g3" android:launchMode="standard"
+            android:taskAffinity="${applicationId}.guest3" android:theme="@style/Theme.VT.Stub"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|smallestScreenSize|uiMode|fontScale|locale|layoutDirection|density" />
+        <activity android:name="io.vt.container.stub.StubSingleTop3" android:exported="false"
+            android:process=":g3" android:launchMode="singleTop"
+            android:taskAffinity="${applicationId}.guest3" android:theme="@style/Theme.VT.Stub"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|smallestScreenSize|uiMode|fontScale|locale|layoutDirection|density" />
+        <activity android:name="io.vt.container.stub.StubSingleTask3" android:exported="false"
+            android:process=":g3" android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.guest3" android:theme="@style/Theme.VT.Stub"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|smallestScreenSize|uiMode|fontScale|locale|layoutDirection|density" />
+        <activity android:name="io.vt.container.stub.StubSingleInstance3" android:exported="false"
+            android:process=":g3" android:launchMode="singleInstance"
+            android:taskAffinity="${applicationId}.guest3" android:theme="@style/Theme.VT.Stub"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|smallestScreenSize|uiMode|fontScale|locale|layoutDirection|density" />
+        <receiver android:name="io.vt.container.runtime.ControlReceiver3"
+            android:exported="false" android:process=":g3" />
+        <service android:name="io.vt.container.stub.StubGuestService3"
+            android:exported="false" android:process=":g3" />
+        <service android:name="io.vt.container.stub.BroadcastRelayService3"
+            android:exported="false" android:process=":g3" />
+        <service android:name="io.vt.container.stub.StubJobService3"
+            android:exported="false" android:process=":g3"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 </manifest>

@@ -32,6 +32,8 @@ import android.os.Process
 import android.util.Base64
 import android.util.DisplayMetrics
 import dalvik.system.DexClassLoader
+import io.vt.container.SlotConfig
+import io.vt.container.SlotRegistry
 import io.vt.container.data.GuestRecord
 import io.vt.container.data.GuestStore
 import io.vt.container.data.ModuleStore
@@ -39,6 +41,7 @@ import io.vt.container.data.StoredActivityInfo
 import io.vt.container.data.syntheticInstalledNativeLibDir
 import io.vt.container.data.syntheticInstalledSourceDir
 import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XSharedPreferences
 import de.robv.android.xposed.XposedBridge
 import io.vt.xposed.Hooker
 import io.vt.xposed.ModuleSpec
@@ -46,6 +49,8 @@ import io.vt.xposed.XposedLog
 import io.vt.xposed.XposedRuntime
 import java.io.File
 import java.lang.reflect.Field
+
+enum class JobStartResult { FAILED, FINISHED, RUNNING }
 
 class GuestSession(
     val host: Application,
@@ -73,6 +78,9 @@ class GuestSession(
     lateinit var loadedApk: Any
     lateinit var packageInfo: PackageInfo
     var guestApplication: Application? = null
+    @Volatile
+    var currentActivityClass: String? = null
+    val guestTaskIds = java.util.Collections.synchronizedSet(mutableSetOf<Int>())
     var modulesLoaded = false
     private var rpcCompatInitialized = false
     private var accountCompatInitialized = false
@@ -82,6 +90,12 @@ class GuestSession(
     private val guestProviders = HashMap<String, ContentProvider>()
 
     private val guestServices = HashMap<String, GuestServiceInstance>()
+    private val guestJobBindings = java.util.Collections.synchronizedMap(
+        java.util.WeakHashMap<android.app.job.JobParameters, GuestJobBinding>()
+    )
+    private val guestJobIds = java.util.Collections.synchronizedMap(
+        java.util.WeakHashMap<android.app.job.JobParameters, Int>()
+    )
     private val serviceStopCallbacks = HashMap<String, () -> Unit>()
     private val foregroundNotificationIds = HashMap<String, Int>()
     private val serviceBindings = HashMap<ServiceConnection, ComponentName>()
@@ -96,6 +110,12 @@ class GuestSession(
     @Synchronized
     fun initialize() {
         if (::classLoader.isInitialized) return
+        // XSharedPreferences may be constructed with a File path in either the module
+        // config Guest or the target Guest; only container-owned dirs are readable.
+        XSharedPreferences.addAllowedRoot(File(record.dataDir))
+        record.deviceProtectedDataDir.takeIf { it.isNotBlank() }?.let {
+            XSharedPreferences.addAllowedRoot(File(it))
+        }
         require(record.apkFiles.isNotEmpty()) { "Guest APK is missing" }
         record.apkFiles.forEach {
             require(File(it).isFile) { "Guest APK not found: $it" }
@@ -740,14 +760,7 @@ class GuestSession(
 
     fun targetSlotForActivity(className: String): Int {
         val targetProcess = activityProcessName(className) ?: record.sourcePackage
-        val currentIsMain = isMainGuestProcess(guestProcessName)
-        return when {
-            isMainGuestProcess(targetProcess) -> if (currentIsMain) slot else 0
-            !currentIsMain && targetProcess == guestProcessName -> slot
-            currentIsMain -> if (slot == 0) 1 else 0
-            // Only one extra process slot exists today; keep additional subprocesses local.
-            else -> slot
-        }
+        return slotForProcess(targetProcess)
     }
 
     fun stubIntentFor(
@@ -795,7 +808,16 @@ class GuestSession(
         val context: Context = app
         val providers = record.providers
             .filter { it.className.isNotBlank() }
-            .filter { it.processName == null || it.processName == record.sourcePackage || it.processName == "${record.sourcePackage}:main" }
+            .filter {
+                when {
+                    it.multiprocess -> true
+                    isMainGuestProcess(guestProcessName) ->
+                        it.processName == null ||
+                            it.processName == record.sourcePackage ||
+                            it.processName == "${record.sourcePackage}:main"
+                    else -> it.processName == guestProcessName
+                }
+            }
             .sortedBy { it.initOrder }
         if (providers.isEmpty()) {
             XposedLog.log("Guest has no main-process providers")
@@ -886,6 +908,13 @@ class GuestSession(
         var startId: Int = 0
     }
 
+    private class GuestJobBinding(
+        val stub: io.vt.container.stub.BaseStubJobService,
+        val className: String,
+        val service: android.app.job.JobService,
+        val hostJobId: Int
+    )
+
     fun resolveServiceClass(intent: Intent?): String? {
         if (intent == null) return null
         val component = intent.component ?: return null
@@ -900,13 +929,20 @@ class GuestSession(
 
     fun targetSlotForService(className: String): Int {
         val targetProcess = serviceProcessName(className) ?: record.sourcePackage
-        val currentIsMain = isMainGuestProcess(guestProcessName)
-        return when {
-            isMainGuestProcess(targetProcess) -> if (currentIsMain) slot else 0
-            !currentIsMain && targetProcess == guestProcessName -> slot
-            currentIsMain -> if (slot == 0) 1 else 0
-            else -> slot
+        return slotForProcess(targetProcess)
+    }
+
+    /**
+     * 为 Guest 的某个进程（主进程或 :sub）分配 :gN 槽位：优先复用已登记的槽，
+     * 否则占用一个空闲槽；全忙时退回当前槽（保持本地运行的旧行为）。
+     */
+    fun slotForProcess(targetProcess: String): Int {
+        if (isMainGuestProcess(targetProcess)) {
+            if (isMainGuestProcess(guestProcessName)) return slot
+            return SlotRegistry.findOrReserve(host, record.id, record.sourcePackage) ?: slot
         }
+        if (targetProcess == guestProcessName) return slot
+        return SlotRegistry.findOrReserve(host, record.id, targetProcess) ?: slot
     }
 
     fun stubServiceIntentFor(original: Intent, guestClass: String, targetSlot: Int): Intent {
@@ -1065,6 +1101,76 @@ class GuestSession(
         }
     }
 
+    fun runningServiceNames(): List<String> =
+        synchronized(guestServices) { guestServices.keys.toList() }
+
+    fun isServiceForeground(className: String): Boolean =
+        foregroundNotificationIds.containsKey(className)
+
+    fun jobServiceProcessName(className: String): String {
+        val declared = serviceProcessName(className)
+        return when {
+            declared.isNullOrBlank() -> record.sourcePackage
+            declared.startsWith(":") -> record.sourcePackage + declared
+            else -> declared
+        }
+    }
+
+    fun startGuestJobService(
+        className: String,
+        params: android.app.job.JobParameters,
+        stub: io.vt.container.stub.BaseStubJobService,
+        guestJobId: Int,
+        hostJobId: Int
+    ): JobStartResult {
+        val instance = getOrCreateService(className) ?: return JobStartResult.FAILED
+        val service = instance.service as? android.app.job.JobService
+        if (service == null) {
+            XposedLog.log("VTJOB not a JobService: $className")
+            return JobStartResult.FAILED
+        }
+        guestJobIds[params] = guestJobId
+        guestJobBindings[params] = GuestJobBinding(stub, className, service, hostJobId)
+        return try {
+            if (service.onStartJob(params)) JobStartResult.RUNNING else JobStartResult.FINISHED
+        } catch (t: Throwable) {
+            XposedLog.log("VTJOB onStartJob failed: $className $t")
+            guestJobBindings.remove(params)
+            guestJobIds.remove(params)
+            JobStartResult.FAILED
+        }
+    }
+
+    fun stopGuestJobService(params: android.app.job.JobParameters): Boolean {
+        val binding = guestJobBindings[params] ?: return false
+        return try {
+            binding.service.onStopJob(params)
+        } catch (t: Throwable) {
+            XposedLog.log("VTJOB onStopJob failed: ${binding.className} $t")
+            false
+        }
+    }
+
+    fun guestJobIdFor(params: Any?): Int? =
+        if (params == null) null else guestJobIds[params]
+
+    fun guestJobHostIdFor(params: Any?): Int? =
+        if (params == null) null else guestJobBindings[params]?.hostJobId
+
+    fun onGuestJobFinished(
+        service: android.app.job.JobService,
+        params: android.app.job.JobParameters,
+        wantsReschedule: Boolean
+    ): Boolean {
+        val binding = guestJobBindings[params] ?: return false
+        if (binding.service !== service) return false
+        guestJobBindings.remove(params)
+        guestJobIds.remove(params)
+        // 先移除 id 映射，StubJobService 调框架 jobFinished 时必须看到宿主任务 id。
+        binding.stub.finishGuestJob(binding.hostJobId, params, wantsReschedule)
+        return true
+    }
+
     fun bindGuestServiceByClass(className: String, intent: Intent?): IBinder? {
         val instance = getOrCreateService(className) ?: return null
         return try {
@@ -1199,16 +1305,54 @@ class GuestSession(
     }
 
     @Synchronized
+    /** 静态 Receiver 只在声明进程注册：主进程声明不再复制到子进程，子进程声明不再被跳过。 */
+    private fun receiverInCurrentProcess(declared: String?): Boolean {
+        val process = when {
+            declared.isNullOrBlank() -> record.sourcePackage
+            declared.startsWith(":") -> record.sourcePackage + declared
+            else -> declared
+        }
+        return if (process == record.sourcePackage || process == "${record.sourcePackage}:main") {
+            isMainGuestProcess(guestProcessName)
+        } else {
+            process == guestProcessName
+        }
+    }
+
+    private val staticReceiversByAction =
+        HashMap<String, MutableList<BroadcastReceiver>>()
+
+    /** RelayService 在子进程注册完静态 Receiver 后重发原广播。 */
+    fun relayBroadcast(intent: Intent) {
+        installStaticReceiversOnce(guestApplication ?: host)
+        val copy = Intent(intent).apply {
+            component = null
+            setPackage(null)
+        }
+        val action = copy.action
+        val receivers = synchronized(staticReceiversByAction) {
+            action?.let { staticReceiversByAction[it]?.toList() }.orEmpty()
+        }
+        if (receivers.isNotEmpty()) {
+            for (receiver in receivers) {
+                runCatching { receiver.onReceive(host, Intent(copy)) }
+                    .onFailure { XposedLog.log("Broadcast relay deliver failed: $it") }
+            }
+            XposedLog.log(
+                "Broadcast relayed directly: $action to ${receivers.size} in $guestProcessName"
+            )
+            return
+        }
+        host.sendBroadcast(copy)
+        XposedLog.log("Broadcast relayed: ${copy.action} in $guestProcessName")
+    }
+
     fun installStaticReceiversOnce(app: Application) {
         if (staticReceiversInstalled) return
         staticReceiversInstalled = true
         var count = 0
         for (stored in record.receivers) {
-            if (stored.processName != null && stored.processName != record.sourcePackage &&
-                stored.processName != "${record.sourcePackage}:main"
-            ) {
-                continue
-            }
+            if (!receiverInCurrentProcess(stored.processName)) continue
             if (stored.actions.isEmpty()) continue
             try {
                 val cls = Class.forName(stored.name, true, classLoader)
@@ -1230,6 +1374,10 @@ class GuestSession(
                             host.registerReceiver(receiver, filter)
                         }
                         markReceiverRegistered(receiver, filter)
+                        synchronized(staticReceiversByAction) {
+                            staticReceiversByAction.getOrPut(action) { mutableListOf() }
+                                .add(receiver)
+                        }
                         count++
                     } finally {
                         Hooker.endBypass()
@@ -1247,10 +1395,20 @@ class GuestSession(
         host.registerReceiver(receiver, filter, flag)
     }
 
+    /** Provider 类名 -> authority：部分推送/安装 SDK 会用类名当 authority 探测。 */
+    private val providerAliases: Map<String, String> by lazy {
+        record.providers
+            .filter { it.className.isNotBlank() && it.authority.isNotBlank() }
+            .associate { it.className to it.authority }
+    }
+
     fun transportForAuthority(authority: String?): Any? {
         if (authority.isNullOrBlank()) return null
         val plain = authority.substringAfterLast('/').substringBefore('@')
-        return providerTransports[plain] ?: providerTransports[authority]
+        return providerTransports[plain]
+            ?: providerTransports[authority]
+            ?: providerAliases[plain]?.let { providerTransports[it] }
+            ?: providerAliases[authority]?.let { providerTransports[it] }
     }
 
     fun hasGuestProvider(authority: String?): Boolean = transportForAuthority(authority) != null
@@ -1266,10 +1424,11 @@ class GuestSession(
                 .invoke(null, guestProcessName)
             XposedLog.log("Guest process name set to $guestProcessName")
             // ps/proc readers also look at comm; keep it consistent with the guest
-            // process instead of io.vt.framework:gN.
+            // process instead of io.vt.framework:gN. /proc/self/comm 写入在
+            // untrusted_app 下可能被拒，直接走 prctl(PR_SET_NAME)。
             runCatching {
-                File("/proc/self/comm")
-                    .writeText(guestProcessName.take(15))
+                val ok = io.vt.xposed.VtNative.setProcessName(guestProcessName.take(15))
+                XposedLog.log("Guest comm set to ${guestProcessName.take(15)} ok=$ok")
             }
         }.onFailure { XposedLog.log("setArgV0 failed: $it") }
         try {
@@ -1305,7 +1464,6 @@ class GuestSession(
                         ", osProcess=" + android.os.Process.myPid()
                 )
                 runCatching {
-                    if (record.sourcePackage != "com.phoenix.read") return@runCatching
                     io.vt.xposed.VtNative.ensureLoaded()
                     val logDir = File(host.filesDir, "logs").apply { mkdirs() }
                     val crashLog = File(logDir, "native-crash.log")
@@ -1352,11 +1510,6 @@ class GuestSession(
 
 
     private fun initializeBytedanceRpc(app: Application) {
-        if (record.sourcePackage != "com.dragon.read" &&
-            record.sourcePackage != "com.phoenix.read"
-        ) {
-            return
-        }
         runCatching {
             val cls = Class.forName("com.dragon.read.app.launch.task.g4", true, classLoader)
             val field = cls.getDeclaredField("a").apply { isAccessible = true }
@@ -1375,11 +1528,6 @@ class GuestSession(
     }
 
     private fun installBytedanceProcessShims() {
-        if (record.sourcePackage != "com.dragon.read" &&
-            record.sourcePackage != "com.phoenix.read"
-        ) {
-            return
-        }
         runCatching {
             val cls = Class.forName("com.ss.android.common.util.ToolUtils", true, classLoader)
             val count = XposedBridge.hookAllMethods(
@@ -1395,11 +1543,6 @@ class GuestSession(
     }
 
     private fun initializeBytedanceAccount(app: Application) {
-        if (record.sourcePackage != "com.dragon.read" &&
-            record.sourcePackage != "com.phoenix.read"
-        ) {
-            return
-        }
         runCatching {
             val cls = Class.forName("com.dragon.read.app.launch.task.p5", true, classLoader)
             val instance = cls.getDeclaredConstructor().newInstance()
@@ -1413,11 +1556,6 @@ class GuestSession(
     }
 
     private fun initializeBytedanceHttp(app: Application) {
-        if (record.sourcePackage != "com.dragon.read" &&
-            record.sourcePackage != "com.phoenix.read"
-        ) {
-            return
-        }
         runCatching {
             val httpClass = Class.forName("com.dragon.read.base.http.k", true, classLoader)
             val initialized = httpClass.getDeclaredField("b").apply { isAccessible = true }
@@ -1455,11 +1593,6 @@ class GuestSession(
     }
 
     private fun initializeBytedancePlayer() {
-        if (record.sourcePackage != "com.dragon.read" &&
-            record.sourcePackage != "com.phoenix.read"
-        ) {
-            return
-        }
         runCatching {
             val loader = Class.forName("com.ss.ttm.player.TTPlayerLibLoader", true, classLoader)
             Thread({
@@ -1471,12 +1604,6 @@ class GuestSession(
         }.onFailure { XposedLog.log("TTPlayer preload setup failed: $it") }
     }
 
-    private fun installedModuleApk(packageName: String): String? {
-        return runCatching {
-            host.packageManager.getApplicationInfo(packageName, 0).sourceDir
-        }.getOrNull()?.takeIf { File(it).isFile }
-    }
-
     fun loadModulesOnce(app: Application?) {
         if (modulesLoaded) return
         modulesLoaded = true
@@ -1484,13 +1611,12 @@ class GuestSession(
             val moduleStore = ModuleStore.get(host)
             val specs = record.enabledModules.mapNotNull { modulePackage ->
                 val module = moduleStore.find(modulePackage)
-                val installedPath = module?.apkPath?.takeIf { File(it).isFile }
-                    ?: installedModuleApk(modulePackage)
-                if (installedPath == null) {
-                    XposedLog.log("模块不可用: $modulePackage（未安装或 APK 不存在）")
+                val apkPath = module?.apkPath?.takeIf { File(it).isFile }
+                if (apkPath == null) {
+                    XposedLog.log("模块不可用: $modulePackage（未导入或 APK 不存在）")
                     null
                 } else {
-                    ModuleSpec(modulePackage, installedPath, module?.label ?: modulePackage)
+                    ModuleSpec(modulePackage, apkPath, module.label)
                 }
             }
             if (specs.isEmpty()) {

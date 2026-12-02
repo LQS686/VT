@@ -3,12 +3,13 @@ package io.vt.framework
 import android.app.Application
 import io.vt.container.GuestBootstrap
 import io.vt.container.HostServices
+import io.vt.container.SlotConfig
 
 class VtApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         val process = currentProcessName() ?: ""
-        if (process.endsWith(":g0") || process.endsWith(":g1")) {
+        if (SlotConfig.slotFromProcessName(process) != null) {
             GuestBootstrap.bootstrap(this, process)
         } else {
             HostServices.bootstrap(this)

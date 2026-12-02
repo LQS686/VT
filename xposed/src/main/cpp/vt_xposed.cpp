@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <link.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
@@ -1110,6 +1111,16 @@ Java_io_vt_xposed_VtNative_installNativeTrace(JNIEnv *env, jclass, jstring path)
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
+Java_io_vt_xposed_VtNative_setProcessName(JNIEnv *env, jclass, jstring name) {
+    if (name == nullptr) return JNI_FALSE;
+    const char *raw = env->GetStringUTFChars(name, nullptr);
+    if (raw == nullptr) return JNI_FALSE;
+    int result = prctl(PR_SET_NAME, raw);
+    env->ReleaseStringUTFChars(name, raw);
+    return result == 0 ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
 Java_io_vt_xposed_VtNative_installEnvShim(
         JNIEnv *env, jclass, jstring hostPackage, jstring guestPackage, jstring realApk,
         jstring dataDir, jstring deviceDataDir, jstring externalDir) {
@@ -1187,10 +1198,10 @@ Java_io_vt_xposed_VtNative_installEnvShim(
         TraceHook("access", reinterpret_cast<void *>(trace_access),
                   reinterpret_cast<void **>(&orig_access));
     }
-    if (!g_faccessat_hooked) {
-        TraceHook("faccessat", reinterpret_cast<void *>(trace_faccessat),
-                  reinterpret_cast<void **>(&orig_faccessat));
-    }
+    // faccessat 不做 inline hook：bionic 的 access()/HAL 模块探测会走 faccessat，
+    // Dobby 替换后 gralloc mapper 探测全部失败，首帧触发
+    // LOG_ALWAYS_FATAL("gralloc-mapper is missing")。access() 已单独 Hook，
+    // 路径校验能力不受影响。
     if (!g_opendir_hooked) {
         TraceHook("opendir", reinterpret_cast<void *>(trace_opendir),
                   reinterpret_cast<void **>(&orig_opendir));

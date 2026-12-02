@@ -168,6 +168,10 @@ import_guest() {
     adb_ shell am start -n "$HOST_PKG/.DebugControlActivity" \
         --es action import --es pkg "$GUEST_PKG" > /dev/null
     sleep 4
+    # 模块必须先导入容器，Guest 才会加载它。
+    adb_ shell am start -n "$HOST_PKG/.DebugControlActivity" \
+        --es action importmodule --es pkg "$MODULE_PKG" > /dev/null
+    sleep 4
     enable_module
 }
 

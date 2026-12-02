@@ -88,3 +88,5 @@ abstract class BaseStubGuestService : Service() {
 
 class StubGuestService0 : BaseStubGuestService()
 class StubGuestService1 : BaseStubGuestService()
+class StubGuestService2 : BaseStubGuestService()
+class StubGuestService3 : BaseStubGuestService()

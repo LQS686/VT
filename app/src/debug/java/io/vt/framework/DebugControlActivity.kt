@@ -8,6 +8,7 @@ import io.vt.container.data.GuestStore
 import io.vt.container.data.LaunchOutcome
 import io.vt.container.data.ModuleStore
 import io.vt.container.imports.GuestImporter
+import io.vt.container.imports.ModuleImporter
 import io.vt.xposed.XposedLog
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -50,11 +51,21 @@ class DebugControlActivity : Activity() {
                             ?.let { "imported ${it.label} ${it.apkFiles.size}" } ?: "import failed"
                     }
                     "modules" -> {
-                        val modules = ModuleStore.get(this@DebugControlActivity).refresh()
-                        "modules=${modules.size}: " + modules.joinToString { it.packageName }
+                        val candidates = ModuleImporter(
+                            this@DebugControlActivity,
+                            ModuleStore.get(this@DebugControlActivity)
+                        ).discoverInstalled()
+                        "unimported=${candidates.size}: " + candidates.joinToString { it.packageName }
+                    }
+                    "importmodule" -> {
+                        val record = ModuleImporter(
+                            this@DebugControlActivity,
+                            ModuleStore.get(this@DebugControlActivity)
+                        ).importInstalled(pkg)
+                        if (record == null) "import module failed: $pkg"
+                        else "imported module ${record.label} ${record.apkPath}"
                     }
                     "enable" -> {
-                        ModuleStore.get(this@DebugControlActivity).refresh()
                         val guest = store.findBySourcePackage(pkg) ?: store.getById(pkg)
                         if (guest == null) "no guest $pkg" else {
                             val enabled = guest.enabledModules.toMutableSet()
@@ -111,6 +122,16 @@ class DebugControlActivity : Activity() {
                             }
                             store.ensureGuestLayout(guest)
                             "cleared ${guest.label}"
+                        }
+                    }
+                    "resetid" -> {
+                        val guest = store.findBySourcePackage(pkg) ?: store.getById(pkg)
+                        if (guest == null) "no guest $pkg" else {
+                            GuestLauncher(this@DebugControlActivity, store).stop(guest)
+                            Thread.sleep(800)
+                            java.io.File(guest.dataDir, ".vt_identity.properties").delete()
+                            java.io.File(guest.dataDir, ".vt_identity_salt").delete()
+                            "identity reset ${guest.label}"
                         }
                     }
                     "dumplog" -> {

@@ -54,13 +54,13 @@
 | 元数据/签名 | ✅ `meta=meta-ok`, `signers=1` |
 | 通知渠道 | ✅ Guest `NotificationManager` 重映射到宿主，NewPipe 启动不再因 `createNotificationChannels` 崩溃 |
 | Toast | ✅ `Toast$TN` 包名/Context 宿主化 + `INotificationManager$Stub$Proxy.*Toast*` callingPackage 重写；修复 Guest `ToastUtils` 触发的 `SecurityException` 进程崩溃（见 3.6.4） |
-| 真机身份一致性 | ⚠️ 已伪造：真实安装 APK/原生库路径、codePath/resourcePath、首次安装/更新时间、进程 cmdline/comm、`getRunningAppProcesses`、从 PM/UID 列表中隐藏容器包；仍未伪造：guest dataDir、内核 UID、`/proc/self/maps` 中的容器/Xposed 库 |
+| 真机身份一致性 | ⚠️ 已伪造：真实安装 APK/原生库路径、codePath/resourcePath、首次安装/更新时间、进程 cmdline/comm、`getRunningAppProcesses`、`getRunningTasks/getAppTasks`、从 PM/UID 列表中隐藏容器包；仍未伪造：guest dataDir、内核 UID、`/proc/self/maps` 中的容器/Xposed 库 |
 | 明文 HTTP | ✅ 宿主允许 cleartext，修复番茄系 CDN `CLEARTEXT communication ... not permitted` |
 | 服务端防盗版 | ⚠️ Metasec 的**本地反 Hook 采样**已屏蔽，正文可读；服务端风险状态仍会滞留在部分会话，`ILLEGAL_ACCESS` 无法从本地彻底消除 |
 | 运行时权限 | ✅ `requestPermissions` 按宿主真实授权自动回调；撤销宿主通知权限时 NewPipe 收到 DENIED 且不崩溃 |
 | PendingIntent | ✅ Guest 创建改用宿主身份；Activity 目标改走占位 Activity |
 | MediaSession | ✅ `MediaSessionManager.createSession` 使用宿主上下文，NewPipe PlayerService 初始化成功 |
-| JobScheduler | ⚠️ 返回成功的空实现（不真正调度）；用于让 WorkManager 启动链路通过 |
+| JobScheduler | ✅ 镜像到宿主真实调度（StubJobService0/1，同步/异步/周期/取消/查询）；OEM 自启动策略可能拦截进程死亡后的任务冷启动 |
 | 前台服务/通知 | ✅ 真实通知展示、点击回跳 Guest、`stopForeground`/停止容器取消；无 AMS 前台服务语义/oom 提升 |
 | R8/ABI 分包 | ✅ releaseTest 2.8 MB/ABI，示例应用全链路复测通过 |
 
@@ -77,7 +77,9 @@
    Intent 内的 Guest 包名改为宿主；对 Activity 目标使用占位 Activity + 原始 Intent；
 5. **媒体会话**：`MediaSessionManager.createSession` 前把管理器的 `mContext` 换成宿主，使 SessionManagerService
    的所有权校验通过；
-6. **JobScheduler**：Hook 实际实现类 `android.app.JobSchedulerImpl`，返回成功空结果，避免 WorkManager 初始化中断。
+6. **JobScheduler**：Guest 的 `schedule/enqueue` 镜像成宿主 JobScheduler 任务（StubJobService0/1），
+   保留 extras、常用约束与周期语义；`cancel/cancelAll/getPendingJob/getAllPendingJobs` 按 Guest 视图映射，
+   Guest 停止时取消其全部镜像任务（与 force-stop 一致）。
 
 验证结果：
 
@@ -119,11 +121,11 @@
   （`slot=1`），并显示 RemoteActivity；主进程 `:g0` 继续存活；
 - 页面显示子进程 pid、Application 类名、同一 Guest 数据目录；
 - 返回键回到 `:g0` 的 MainActivity；
-- 框架“停止”先通过 `finishAndRemoveTask()` 移除该 Guest 的所有占位任务，再向两个槽发送停止指令，
-  `:g0` 与 `:g1` 均退出，不会留下重新占用进程槽的幽灵任务。
+- 框架“停止”先通过 `finishAndRemoveTask()` 移除该 Guest 的所有占位任务，再向该 Guest 占用的槽发送停止指令，
+  属于它的 `:g0–:g3` 进程均退出，不会留下重新占用进程槽的幽灵任务。
 
-限制：只支持一个额外进程槽；跨进程 Service/Provider/Receiver 未做 Binder 桥接；同一 Guest 有两个以上子进程
-或两个 Guest 同时使用子进程时可能复用冲突。
+限制：最多 4 个进程槽（同一 Guest 主进程 + 最多 3 个子进程）；两个 Guest 同时用满子进程时仍会退回本进程；
+跨进程 Service/Provider/Receiver 未做 Binder 桥接。
 
 截图：[guest-remote-process.png](screenshots/guest-remote-process.png)、
 [guest-remote-release.png](screenshots/guest-remote-release.png)。
@@ -1099,12 +1101,12 @@ MuMu 上番茄与抖音此前的“空白/崩溃”被定位到一个与容器�
 资源替换仅字符串级；system_server/系统进程不支持；libxposed 热重载未实现；
 模块功能依赖目标 App 版本与混淆映射，版本不匹配会在 UI 显示失败原因。
 
-### 3.6.19 模块界面双入口与容器内设置隔离（2026-10-29 真机实测）
+### 3.6.19 模块界面双入口与容器内设置隔离（2026-10-29 真机实测；真机入口已于 3.6.30 移除）
 
-- 模块页对每个有启动 Activity 的模块提供两个入口：
+- 模块页对每个有启动 Activity 的模块提供容器内入口：
   - **容器内界面**：把模块 App 作为独立 Guest 导入并启动（`:g0`/`:g1`），
     数据在 `files/guests/<module>/data`，与真机模块 App 完全分离；
-  - **真机界面**：`getLaunchIntentForPackage` 启动容器外的真机模块 App。
+  - **真机界面**（历史记录，3.6.30 已移除）：`getLaunchIntentForPackage` 启动容器外的真机模块 App。
 - 容器内设置生效链路：模块 Guest 的 `data/shared_prefs/*.xml` 与
   `data_de/shared_prefs/*.xml` 在会话初始化、`Activity.onPause/onStop/onDestroy`
   及 400ms 补同步时，单向复制到 `files/module_prefs/<module>/*.xml`；
@@ -1473,27 +1475,451 @@ POST https://aweme.snssdk.com/passport/mobile/send_code/
 目前只对红果开启，见 3.6.x"原生路径映射加固"），让滑块能弹出来；② 等待/配合字节的
 验证中心专项方案；③ 继续按现有建议，在真机完成抖音登录、容器红果共享该账号。
 
+### 3.6.29 模块数据面隔离：prefs/files 镜像、路径回落与存储沙箱（2026-10-30 真机实测）
+
+针对模块配置的读写链路补了三处，原则是**容器数据与宿主机数据严格隔离**：
+
+- **prefs/files 容器镜像（单一副本）**：模块 App 作为容器 Guest 写自己的数据目录；
+  目标 Guest 里的模块代码只读宿主 `files/module_prefs/<module>/`。
+  libxposed service（`ModuleServiceBinder`）也会直接写该镜像，因此同步按
+  “较新者优先”：较新的镜像不会被旧 Guest prefs 覆盖。
+  除原有 `shared_prefs/*.xml` 外，新增模块 `files/` 顶层文件镜像到
+  `files/module_prefs/files/<module>/`，供 libxposed `listRemoteFiles` /
+  `openRemoteFile` 使用；`classes_*.dex` 与超过 4MB/总 16MB 的文件跳过。
+  SharedPreferences `apply/commit` 后会即时补一次同步，不再只依赖 Activity 生命周期。
+- **真实路径回落**：模块用 `XSharedPreferences(File)` 硬编码
+  `/data/data/<module>/shared_prefs/x.xml` 时，映射到容器镜像；只有模块 Guest 数据根
+  与镜像根允许直接读取。其他宿主路径（如 `files/logs/xposed.log`）拒绝并返回空配置，
+  不会借宿主 UID 读取宿主机文件。
+- **模块设置存储沙箱**（仅 `moduleInterface`）：`/sdcard`、`/storage/emulated/0`、
+  `/storage/self/primary`、`/data/media/0` 与 `Environment` 公共目录映射到
+  `guests/<id>/data/external/public`；只对该 Guest 虚拟授予
+  `READ/WRITE_EXTERNAL_STORAGE`，并让 `isExternalStorageManager()` 返回 true。
+  目标 Guest 的权限判定仍只按宿主真实授权，不会获得宿主机媒体/文件访问能力。
+
+真机验证（23116PN5BC / Android 16 / arm64，debug 宿主）：
+
+- 容器内 HookVip 配置页正常打开；写入容器内 `plugin_settings.xml` 与
+  `files/remote_probe.json` 后，镜像同步 `prefs=1 files=1`；
+- 启动红果 Guest 后，模块侧 `plugin_settings` 读到
+  `exists=true size=261`（此前为 `exists=false`），`XSharedPreferences` 不再报
+  对应 key missing；
+- 示例模块探针：真实模块路径 `mapped to container mirror`，读到
+  `container-mirror-ok`；`/data/user/0/io.vt.framework/files/logs/xposed.log`
+  被 `denied (outside container roots)`，配置值为空；
+- HookVip 的“拓展功能”页只操作容器 Guest 列表与 prefs，本身不访问 `/sdcard`，
+  因此存储沙箱仅确认安装（`hooks=10`），路径映射与虚拟授权仍待其它模块实测。
+
+限制：XSharedPreferences 仍是只读；模块配置写入发生在容器内模块 Guest，宿主机模块
+App 的设置不会自动带入容器（隔离设计）。模块若通过 MediaStore/SAF 访问相册等宿主
+媒体，当前不会获得宿主权限，仍需后续按容器文件提供器方案补齐。
+
+### 3.6.30 模块显式导入与应用/模块分离管理（2026-10-30 真机实测）
+
+- **模块必须导入**：`ModuleStore` 只保留 `origin=imported/file` 记录；真机已安装模块在「模块」页
+  显式导入，APK 复制到 `files/modules/<pkg>.apk` 并设为只读；模块 APK 文件导入同样落到该目录。
+  未导入模块不会写入可用列表，也不会被 Guest 加载。
+- **不再回退真机 APK**：`GuestSession.loadModulesOnce` 只查 `ModuleStore`；旧版自动扫描留下的
+  `origin=installed` 记录不再可用，应用启用列表里残留的模块会记录“未导入”后跳过，需重新导入。
+- **应用/模块分开**：应用导入列表排除 Xposed 模块；模块自身配置 Guest（HookVip/Dyyds 等）不再出现在
+  应用列表，统一在模块卡片显示“容器配置已导入/未导入”，只提供容器界面入口（真机界面已移除）。
+- **只读 dex**：Android 14+ 拒绝 PathClassLoader 加载可写 APK（`Writable dex file ... is not allowed`），
+  导入副本必须 `setReadOnly()`；已修复并真机验证。
+- **更新方式**：真机模块更新后在「模块」页重新导入即可刷新容器副本，容器数据与启用关系保留。
+
+真机验证（23116PN5BC / Android 16 / arm64，debug 宿主）：
+
+- 升级后应用列表只剩 3 个普通应用（示例、抖音、红果），HookVip/Dyyds 的配置 Guest 不再混入；
+- 模块页初始 `已导入 0 / 发现 13 未导入`；导入示例模块后候选消失、模块卡片出现，
+  模块 APK 权限为 `-r--------`；启动示例应用日志出现 `加载模块 ... PrefsProbe`，无 FATAL；
+- 再导入 HookVip/Dyyds：`已导入 3 / 发现 12 未导入`，HookVip 卡片显示“容器配置已导入”，
+  可直接打开容器界面；应用列表仍保持 3 个普通应用；
+- 更新后的 `scripts/pm-regression.sh` 会显式导入示例模块；三场景回归
+  `PASS=7 FAIL=0`（28 项断言 × 3，模块注入成功，无 FATAL）；
+- 旧 `origin=installed` 模块不会被加载，需按新流程显式导入。
+
+### 3.6.31 红果精简模块：移除商城/福利与红包挂件（2026-10-30 真机实测）
+
+`module-hongguo-lite`（仅作用 `com.phoenix.read`，适配 7.4.2.32）做三件事：
+
+- **导航精简**：遍历主界面原生 View，按文案“商城/福利”找到底部 Tab 的可点击父项并设为 GONE；
+  `BottomTabBarLayout` 自动重排为“首页/剧场/我的”。如果启动时停留在被移除 Tab，则自动点回首页。
+- **红包挂件**：隐藏 `com.bytedance.ug.sdk.kmp.novel.pendant.*` 覆盖层（播放器红包/金币挂件），
+  在 `onResume/onWindowFocusChanged` 与全局布局回调中重复清理，避免重新弹出。
+- **路由拦截**：拦截 `brand_mall` / `nativemall` / `ecom_*` / `welfare` / `benefit` / `gamecenter` /
+  `minigame` 等 Intent；点击残留入口时提示“该入口已移除”。
+
+「我的」页的商城/游戏/提现快捷入口由 Compose 绘制，曾尝试背景色遮罩但视觉突兀（出现空白带），
+已移除遮罩；这些入口保持原样，仅由路由拦截阻止跳转。底部导航与红包挂件仍正常精简。
+
+真机验证（23116PN5BC / Android 16 / arm64，容器 releaseTest + 显式导入模块）：
+
+- 红果首页底部导航只剩 `首页 / 剧场 / 我的`，间距自动均分；
+- 首页右侧红包挂件（`4952金币`）消失；切换/返回首页不再出现；
+- 「我的」页商城/游戏/提现快捷卡片保持原样，不使用遮罩；点击商城日志出现
+  `blocked route sslocal://nativeMall?...`，页面不跳转；
+- 视频播放、推荐流与「我的」页历史列表正常，无 FATAL。
+
+限制：模块基于当前 7.4.2.32 的导航文案与挂件包名；应用更新后若文案/类名变化，
+需按日志中的 `VT-HGLITE` miss 调整。Compose 快捷卡片不强行裁剪/遮挡，避免破坏页面观感。
+
+### 3.6.32 登录/账号链路通用化修复（2026-10-30 真机实测）
+
+此前原生路径 shim、虚拟设备身份、AppLog ID 对齐只对红果生效，番茄/抖音等应用登录链路
+缺少这些容器能力。本轮把登录相关逻辑从“按包名白名单”改为通用容器能力：
+
+- **通用原生环境 shim / 设备 profile**：所有 Guest 在加载类与 native 库前安装 env shim，
+  并把 Guest 的稳定身份写入 native device profile；不再限定 `com.phoenix.read`。
+- **通用身份与安装标识对齐**：`hookDeviceIdentity`、`hookAppLogIdentity`、`hookRpcCommonIds`
+  去掉包名门控，按类/已落盘安装标识是否存在自动启用；Dragon/Aweme 等同类 SDK 都会命中。
+- **系统服务归属通用改写**：TelephonyRegistry、WiFiManager（含 `getDhcpInfo`）、AppOps、
+  NetworkStats 的 proxy 参数统一把 Guest 包名/AttributionSource 换成宿主；
+  不再只修抖音电话监听。Cronet/TTNet 的 Wi‑Fi 流量统计与 AppOps 调用不再抛
+  `Package <guest> does not belong to <hostUid>`。
+- **Guest Provider 通知**：Guest Provider 内部 `ContentResolver.notifyChange` 对本地 authority
+  直接短路，避免系统去找真机同名 Provider 产生 Permission Denial。
+- **ByteDance 初始化**：RPC/Account/HTTP/Player/process shim 改为类存在性探测，不再按应用包名跳过。
+
+真机验证（23116PN5BC / Android 16 / arm64）：
+
+- 番茄小说：`early env shim installed=true`、`device profile applied=true`、`VT-ID hooks installed`、
+  `VT-APPID hooks` 均出现；`IWifiManager.getDhcpInfo`、`INetworkStatsService` 归属改写生效；
+  登录页可正常打开，支持一键登录/手机号入口，0 FATAL；
+- 抖音：env shim、device profile、VT-ID 生效，Wi‑Fi/网络服务归属异常消失；启动/推荐流正常；
+- `scripts/pm-regression.sh` 三场景 `PASS=7 FAIL=0`（28 项断言 × 3，无 FATAL，模块注入成功）。
+
+限制：
+- 番茄“一键登录”本质是拉起**真机抖音**授权（跨应用 OAuth）。容器 Guest 的 caller UID/包名
+  与真机 PMS 归属不一致，真机抖音侧无法可靠完成授权回调；建议使用手机号/验证码登录，
+  或先在真机抖音登录后再尝试第三方授权。
+- 抖音登录仍被验证中心返回 `error_code=3053`/“系统繁忙”（见 3.6.27/3.6.28），属于服务端
+  风险判定；本轮不做事实验证绕过/检测对抗，容器侧只修真实兼容缺陷。
+- 多进程 Push/BDInstall Provider 仍会出现后台 Permission Denial（跨 Guest 进程 provider
+  bridge 尚未实现），不影响当前登录页与前台主流程。
+
+### 3.6.33 抖音验证码 WebView 修复与登录 1049 根因确认（2026-10-30 真机实测）
+
+本轮从“验证码黑屏”一路查到登录 1049，结论如下。
+
+**已修复：验证码 WebView 黑屏（通用）**
+
+- 现象：滑块/验证中心页面能打开，但一直黑屏转圈。
+- 根因：Chromium 绑定 `com.google.android.webview/...SandboxedProcessService0` 时，
+  `ContextImpl` 传给 ActivityManager 的 callingPackage 为 null 或 Guest 包名；AMS 抛
+  `SecurityException: BIND_EXTERNAL_SERVICE failed, calling package not owned by UID`，
+  bind 直接返回 false。验证中心 WebView 因此没有渲染进程。
+- 修复：hook `IActivityManager$Stub$Proxy` 的 `bind*` 方法，把倒数第二个参数
+  （callingPackage，null 或 Guest 包名）改写为宿主包名。与 Guest 无关的普通 bind 不受影响。
+- 验证：滑块拼图正常渲染并可提交，之后能收到短信验证码。
+
+**已修复：Guest 进程名（通用）**
+
+- 容器原先只改 `/proc/self/cmdline`，`/proc/self/comm`、`/proc/self/status Name` 仍是
+  `vt.framework:g0`，任何原生风控都能读到容器痕迹。
+- 新增 `VtNative.setProcessName`（`prctl(PR_SET_NAME)`），Guest 启动后 comm 为
+  `com.ss.android.`（15 字符截断，与真机主进程形态一致）；adb 读 `/proc/<pid>/comm` 验证。
+- 同一轮确认 Guest 的 `/proc/self/maps` 已映射真实安装 APK 路径
+  `/data/app/.../com.ss.android.ugc.aweme.../base.apk`。
+
+**未解决：短信登录返回 1049，根因是 TEE attestation 包名**
+
+- 40.9.0、账号绑定号码、无模块、清空 Guest 数据后仍返回：
+  `error_code=1049`，`description=当前应用版本过低或经非官方渠道下载…`。
+- 用户已在宿主机同版本、同账号、启用模块的情况下正常登录，排除了版本、号码、
+  模块、新设备策略、APK 签名/渠道/安装来源、合成 SSAID/序列号等假设。
+- 只读 hook `java.security.KeyStore` 抓到登录页初始化 ticket-guard 的密钥访问：
+  `bd_ticket_guard_key_attestation`、`bdms_alias`（5 级链）、`bdms_alias_cp1/cp2`
+  （`setAttestationChallenge`）。解码证书 DER 后，attestation 扩展
+  （OID 1.3.6.1.4.1.11129.2.1.17）内的 `attestationApplicationId` 是 **`io.vt.framework`**。
+- 即 Android Key Attestation 由 TEE/keystore2 按调用者 UID 写入，容器只能得到宿主包名。
+  服务端校验 ticket-guard/bdms 时判定密钥不属于 `com.ss.android.ugc.aweme`，返回 1049。
+  这不是 Java 层字段能改的：私钥不可导出，伪造证书链过不了 Google/OEM 根校验，
+  请求签名也对不上。
+- 结论：**无 root 容器无法通过该校验**。要真正解决只能让抖音运行在真实 UID
+  （root/系统级虚拟化），属于本项目边界之外；抖音登录继续在宿主机完成。
+
+**收尾**
+
+- 已移除本轮的临时诊断（Cronet tee、请求头/证书抓取、1049 钩子、`vt_login_trace` 开关），
+  保留 bind 归属修复与 comm 修复；Douyin 专用的设备身份对齐实验已回滚。
+- 已恢复 releaseTest arm64 并重新安装；Dyyds 模块恢复启用。
+- 回归：`scripts/pm-regression.sh` `PASS=7 FAIL=0`；红果 Guest 启动正常、0 FATAL；
+  抖音 Guest（40.9.0 + Dyyds）启动正常、0 FATAL。
+
+### 3.6.34 真机身份一致性：物理真机使用宿主真实设备值（2026-10-30 真机实测）
+
+容器原来的 `GuestIdentity` 给每个 Guest 派生 SSAID、`VT...` 序列号、随机 IMEI/MAC/OAID，
+在真机上属于明显合成特征。本轮把**设备级标识**改为宿主真实值，**安装级标识仍按 Guest 隔离**：
+
+- 物理真机（`Build.MODEL != SM-S9110`）：
+  - SSAID：宿主 `Settings.Secure` 的真实值；
+  - 序列号：`Build.getSerial()` 可读则用真实值，否则 `unknown`（与无权限普通应用一致，
+    不再返回 `VT...`）；
+  - IMEI/MEID：真实值可读则用，否则 null；IMSI/SimSerial 仍为空；
+  - MAC：真实 `WifiInfo` 值（Android 10+ 通常为 `02:00:00:00:00:00`）；
+  - OAID/VAID/AAID：尝试读取真机 MSA provider（最多等 1s），读取不到则为空，
+    不再生成随机 UUID；
+  - model/brand/fingerprint/display 继续使用真机 Build。
+- **安装级 ID**（iid/did/clientUdid/openUdid）仍由 Guest salt 派生并与 AppLog 落盘值对齐，
+  不跨 Guest 共享；设备级一致、安装级隔离。
+- 已有 Guest 的旧身份文件在下一次启动时自动升级（保留 iid/did，只替换设备级字段）；
+  `DebugControlActivity` 增加 `resetid` 动作，可强制删除身份文件重建。
+- 模拟器（MuMu，`SM-S9110`）继续使用虚拟 profile，不暴露模拟器宿主值。
+
+真机验证（23116PN5BC / Android 16 / arm64）：
+
+- 红果旧身份自动升级：`VT-ID upgraded to host identity ssaid=… serial=unknown
+  mac=02:00:00:00:00:00 imei= oaid=`；首页推荐流正常、无 110、0 FATAL；
+- 抖音 Guest 新身份：`VT-ID realDevice emulator=false ssaid=… serial=null imei=null
+  mac=02:00:00:00:00:00 oaid=null`，登录页/启动 0 FATAL；
+- `scripts/pm-regression.sh` `PASS=7 FAIL=0`；恢复 releaseTest 后红果/抖音启动 0 FATAL。
+
+限制：OAID/VAID/AAID 在部分机型上无法从 MSA provider 同步读取，会返回空；这不影响
+设备级 SSAID/序列号/IMEI/MAC 的一致性。本机实测 `com.mdid.msa` 未安装、
+`persist.sys.identifierid.supported` 为空、`com.bun.msa.action.bindto.service` 无服务，
+真实应用同样拿不到 MSA OAID，容器返回空与真机一致。TEE attestation 仍是抖音登录 1049 的硬边界
+（见 3.6.33），身份一致性不能改变密钥 attestation 的包名归属。
+
+### 3.6.35 启动性能测量与低风险优化（2026-10-30 真机实测）
+
+针对“红果启动前几秒明显卡顿”，在 releaseTest / 23116PN5BC / Android 16 arm64 上
+做冷启动测量（force-stop 宿主后经 `DebugControl launch` 启动，取 `Displayed` 与
+`Choreographer Skipped`）：
+
+| 场景 | 首帧 Displayed | 主要掉帧 |
+| --- | --- | --- |
+| 官方红果直装 | 1.772s | 100 / 31 / 72 帧 |
+| 容器红果，无模块 | 1.278–1.383s | 33–54 / 39–40 帧 |
+| 容器红果，仅红果精简 | 1.471s | 45 / 40 帧 |
+| 容器红果，仅 HookVip | 1.762s | 66 帧（单次采样） |
+| 容器红果，HookVip+红果精简 | 2.093–2.259s | 97 / 117 / 50 帧（波动大） |
+
+阶段拆解（无模块冷启动）：Guest 进程 bootstrap 后约 54ms 完成容器 Hook 安装，
+env shim 再 +38ms，Application 约 659ms 就绪，Splash 660ms，Main 845ms，首帧 1.38s；
+之后 0.7–0.8s 的停顿来自应用自身初始化（官方同样存在）。容器侧较大单笔开销：
+`attribution-guarded service guards installed=149` 约 46ms、env shim 约 38ms、
+33 个静态 Receiver 安装约 18ms。
+
+结论与处理：
+
+- **容器本身不是主要瓶颈**：无模块时容器首帧反而比官方直装快约 0.4s；
+  官方红果自身也会出现 100/31/72 帧掉帧，属于应用启动/内容初始化。
+- **模块是容器侧最大增量**：HookVip 约 +0.4s，红果精简约 +0.1s，两者叠加可到 +0.8s；
+  HookVip 的耗时发生在其自身 hook 回调/初始化，容器无法在不改变模块语义的前提下移走。
+  追求最快启动时建议关闭重型模块。
+- 已落地的低风险优化：
+  - 模块配置页专用的 `checkPermission` 虚拟授权钩子改为只在 `moduleInterface` Guest
+    的会话初始化时安装；普通 Guest 的 runtime permission shim 从 8 个降到 4 个，
+    减少 `checkPermission` 热路径开销（模块界面已实测正常，`Module permission shims=4`）。
+  - `XposedLog` 改为复用 BufferedWriter（逐行 flush），避免启动期每条日志 open/close。
+  - 对 File 构造器兜底钩子做了 A/B（开 1.253s / 关 1.278s，差异在噪声内），保留原行为。
+- 未做：延迟模块加载/把 HookVip 移到首帧后。HookVip 依赖 `attachBaseContext` 早期 Hook，
+  延后会破坏其功能；如后续要提供“极速启动”模式，需要逐模块声明可延迟并明确告警。
+
+回归：`scripts/pm-regression.sh` PASS=7 FAIL=0；HookVip 模块界面正常打开；
+恢复 releaseTest 后红果、抖音启动均 0 FATAL。
+
+### 3.6.36 多进程 Guest Provider 调查与槽位清理修复（2026-10-30 真机实测）
+
+目标是消除子进程打开主进程 Provider 时的 `Permission Denial`（PushMultiProcessSharedProvider、
+BDInstallProvider、AuthToken 等声明在主进程，但 `:push/:smp` 等子进程会直接查系统 PMS）。
+
+- 现状澄清：容器的 Provider 安装过滤器原本就把主进程 Provider **在每个 Guest 进程本地实例化**；
+  sample `RemoteActivity`（`:g1`）查询主 Provider 已能返回 `provider-ok`。因此失败主要出现在
+  **早期/类名 authority 探测**（如 `com.ss.android.common.util.MultiProcessSharedProvider`、
+  `PluginPackageManagerProvider`）和 Provider 尚未就绪的窗口，而不是所有跨进程访问。
+- 已保留的改进：
+  - **槽位 PID 清理**：Guest 会话登记 `slot_N_pid`；`GuestLauncher.stop` 按登记 PID + 进程名兜底
+    kill（跳过宿主主进程），并只在进程确实退出后释放槽位。修复了旧 Guest 会话占用槽位、
+    下一次 Stub1 启动被“进程已承载 … 拒绝切换”阻断的问题。
+  - **Provider 类名 alias 本地路由**：`transportForAuthority` 支持“Provider 类名 -> authority”
+    的本地映射，覆盖部分 SDK 用类名当 authority 的探测。
+  - 验证：红果停止后立即启动 sample，`RemoteActivity` 正常打开（`:g1`，0 FATAL）；
+    releaseTest `PMS PASS=7/0`。
+- 宿主 Provider 桥原型（已回退）：主 Guest 发布 transport、宿主 `find` 验证通过
+  （`Guest providers published: 35`，`bridge find ... binder=true`），但子进程通过桥拿到的是
+  `BinderProxy`；`ActivityThread.acquireProvider` 需要 `IContentProvider` 接口对象，
+  Android 16 运行时无法通过 app/boot classloader 加载 `android.content.IContentProvider$Stub`
+  做 `asInterface`，`IContentProvider` 包装失败后回落到系统并被拒。该桥不保留。
+- 当前限制：主进程 Provider 在子进程是**独立实例**（非共享单例），对依赖共享内存状态的
+  Provider 语义不完整；类名 authority 的早期探测仍可能在 Provider 就绪前被系统拒绝；
+  真正的共享 Provider 需要框架级 `IContentProvider` 代理/让 Provider 只运行在主进程，暂未实现。
+- 处理：桥、sample 探针已回退；保留槽位 PID 清理与类名 alias；releaseTest 恢复，
+  红果/抖音 0 FATAL。
+
+### 3.6.37 子进程静态 Receiver 按声明进程安装（2026-10-30 真机实测）
+
+- 旧行为：`installStaticReceiversOnce` 只处理主进程声明的 Receiver，声明在 `:remote/:push/:smp`
+  等子进程的 Receiver 被跳过；同时主进程 Receiver 会在每个 Guest 进程重复注册。
+- 现在按清单声明进程安装：主进程声明只在主 Guest 进程注册；子进程声明只在对应子进程注册
+  （短形式 `:remote` 会归一化为完整进程名）。与 Android 语义一致。
+- 未运行子进程：主 Guest 发送广播命中子进程声明的 action 时，启动对应槽位的
+  `BroadcastRelayService`，初始化子进程并注册静态 Receiver 后**直接分发**原广播
+  （不再依赖系统广播队列把进程拉起）。
+- 验证：sample App 同时声明主进程 `SampleStaticReceiver` 和 `:remote` 进程
+  `SampleRemoteReceiver`；冷启动 sample（不打开 RemoteActivity）后：
+  `Broadcast relay: io.vt.sampleapp.REMOTE_STATIC -> io.vt.sampleapp:remote slot=1`、
+  :g1 安装 `SampleRemoteReceiver`，`remote static receiver pid=… action=…`；
+  主进程安装 1 个、`:remote` 安装 1 个，无重复。
+- 限制：Relay 路径只覆盖**静态 Receiver**，且由容器直接调用 `onReceive`，不经过系统
+  广播队列/权限/有序广播语义；动态注册的 Receiver、外部广播以及无空槽位时仍走原路径或丢失。
+  releaseTest `PMS PASS=7/0`；红果、抖音 0 FATAL。
+
+### 3.6.38 启动卡顿同机归因与精简模块优化（2026-10-30 真机实测）
+
+在同一台真机（23116PN5BC / Android 16）用 `atrace`（gfx/view/sched）+ `Displayed` 对
+红果冷启动做 A/B，全部为 force-stop 后冷启动：
+
+| 场景 | Displayed | 首帧后最长 doFrame | 组成 |
+| --- | --- | --- | --- |
+| 官方红果直装 | 1.682s | 300ms | layout 189ms（RV OnLayout 186ms） |
+| 容器，无模块 | 1.035–1.383s | 248ms | layout 182ms |
+| 容器，仅红果精简 | 1.083–1.334s | 313–335ms | layout 约 200ms |
+| 容器，HookVip+红果精简 | 1.792–1.912s | 415ms | layout 328ms |
+
+结论：容器基线（无模块）与官方直装相当甚至更快；**首屏后明显掉帧主要来自模块 Hook
+回调**，其中 HookVip 占大头（+150ms 级 doFrame），红果精简约 +35–90ms；容器本身不是
+卡顿主因。模块 Hook 必须早于应用初始化安装，延后加载会破坏模块语义（3.6.35）。
+
+已落地优化：
+
+- **红果精简 Scrubber 节流**：旧实现把 `scrub()` 直接挂在 `OnGlobalLayoutListener` 上，
+  启动期每次全局布局都遍历整棵视图树；现在全局布局只做调度，实际遍历 250ms 节流、
+  连续 6 次无命中后降频到 1s，并跳过非 VISIBLE 子树。真机日志
+  `VT-HGLITE scrubber settled walks=15 cost=7ms`（优化前无计数，遍历发生在布局回调内）。
+  商城/福利/游戏 tab 与红包挂件仍能移除（`hidden tabs=2` / `pendant=1`）。
+- **移除常驻诊断 Hook**：删除 `NetReqUtil.doAfterDeserialization` 的 110 观测器
+  （每个网络响应都反射调用 `analyseCode`）和 Metasec Map/featureHash 只读转储；
+  保留功能性 shim（URL 事件采样屏蔽、检测开关 14）。`installBytedanceDiagnostics`
+  仍只在 `files/vt_net_trace` 存在时启用。
+- **Hook 分发热路径**：`Hooker.callback` 原先每次被 Hook 调用都新建 `ArrayList` 拷贝
+  并按 priority 排序（每次还新建 Comparator），非静态 backup 还无条件多分配一个参数
+  数组。现在回调在注册时按 priority 有序插入，单回调走无分配快路径，仅多回调时才
+  做数组快照；backup 参数数组按需构造。所有模块（含 HookVip）的每次 Hook 回调都受益。
+  优化后红果双模块冷启动三次首屏最长 doFrame 为 428/395/204ms（优化前单次 415ms，
+  样本波动大，未观察到回退）；PMS 三场景回归 PASS=7/0，模块注入正常。
+- 抖音 `:push` 的 Provider 递归栈溢出本轮尝试复现：40.9.0 双模块运行约 110s 内未
+  拉起 `:push` 进程、无 `StackOverflowError`/FATAL，暂无法定位，保留为未复现项。
+- 静态 Receiver 安装（约 14ms）和 attribution guard（约 46ms）仍在首帧前，属必要语义，
+  未移动。
+
+回归：红果（双模块）启动 0 FATAL，`[模块] HookVip/红果精简 已加载`，tab/挂件移除正常；
+releaseTest 保持安装。
+
+### 3.6.39 JobScheduler 真实调度（2026-10-30 真机实测）
+
+旧行为是 `schedule/enqueue/cancel/查询` 全部返回成功空值，WorkManager 能初始化但任务永不执行。
+现在把 Guest 任务镜像为宿主 JobScheduler 任务：
+
+- 新增 `StubJobService0/1`（分别位于 `:g0/:g1`，`BIND_JOB_SERVICE`）。Guest 调
+  `JobScheduler.schedule` 时，`JobMirror` 用新的宿主 jobId 构造宿主 JobInfo，service 指向
+  当前 Guest 槽位的 StubJobService；原始 JobInfo（含 extras）与 Guest id、组件、进程
+  记录在 `files/vt_jobs/<hostId>/`。Guest 的 extras 原样保留，不混入容器元数据。
+- 复制常用语义：网络/充电/空闲/电量/存储约束、周期 interval/flex、min latency/
+  override deadline、backoff、persisted、importantWhileForeground、prefetch、extras。
+  API 31+ 还会复制 expedited/user-initiated/priority/transient extras/required
+  NetworkRequest/网络字节估算/traceTag，API 24+ 复制 trigger-content URI 与延迟；单项
+  复制失败时回退普通任务（不阻断调度）。仍未复制 ClipData grant flags、namespace，
+  `JobParameters.getJobInfo()` 仍返回宿主视图。
+- 任务启动时 StubJobService 用 `ensureSession + ensureApplication` 初始化 Guest，
+  再实例化 Guest JobService（复用 Guest Service 的 attach/onCreate 链路）。Guest 看到的
+  `params.getJobId()` 会还原成原始 job id；Guest 调 `jobFinished(params, wantsReschedule)`
+  时由容器转发到 StubJobService 的真实框架回调，周期任务按框架语义保留。
+- `cancel/cancelAll/getPendingJob/getAllPendingJobs/getStartedJobs` 均按 Guest 视图映射；
+  Guest 停止时取消该 Guest 的全部镜像任务（与真机 force-stop 一致，避免后台把 Guest 拉起）。
+
+真机验证（sample `JobTestActivity` + `SampleJobService`）：
+
+- 同步任务：`onStartJob id=4242 token=hello`（原始 id/extras 正确），宿主任务执行后
+  `get-job-state` 变为 unknown；
+- 异步任务（onStartJob 返回 true、500ms 后 jobFinished）：`VTJOB start host=… guest=4246`，
+  完成后宿主任务同样清理；
+- 取消：Guest 侧 `getPendingJob` 立即为 null，宿主不存在该任务；
+- 周期任务：完成后宿主仍为 `waiting`，Guest 停止时被取消；
+- 高级任务：expedited + priority + 网络估算 + transient extras 的 4248 正常调度并执行，
+  `onStartJob id=4248 token=advanced transient=x`；trigger-content 的 4249 为 `waiting`，
+  Guest 停止时被取消；
+- Guest 停止：`VTJOB cancel guest=… host=…` 清理全部任务（含历史遗留镜像），状态变 unknown；
+- PMS 三场景回归 PASS=7/0；红果（HookVip+红果精简）启动 0 FATAL。
+
+限制（如实记录）：
+
+- **OEM 自启动拦截**：宿主进程被系统杀死/清后台后，`cmd jobscheduler run -f` 触发
+  StubJobService 时 HyperOS 记录 `AutoStartManagerService: MIUILOG- Reject service …
+  StubJobService0`，任务被系统丢弃。官方应用同样受该策略约束；需要在系统设置里给
+  “VT 框架”开启自启动，容器无法绕过。
+- JobService 运行在当前 Guest 槽位进程（`:g0/:g1`），而不是 Guest 清单里声明的任意
+  子进程；并发任务数受两个槽位限制。
+- `JobParameters.getJobInfo()`、namespace、expedited 配额等未虚拟化，属已知近似。
+
+### 3.6.40 ActivityManager 任务视图虚拟化（2026-10-30 真机实测）
+
+sample 探针发现两个问题：
+
+- `getRunningTasks` 直接把宿主 stub 任务和容器调试页暴露给 Guest：
+  `base=io.vt.framework/.stub.StubStandard0`、`base=io.vt.framework/.DebugControlActivity`；
+- `getAppTasks()` 直接抛
+  `SecurityException: Permission Denial: package=io.vt.sampleapp does not belong to uid=10585`
+  （Guest 包名不属于宿主 UID，AMS 在归属校验阶段就拒绝）。
+
+修复：
+
+- Guest Activity 在 `onCreate/onResume` 记录 `taskId`（GuestSession.guestTaskIds）与当前
+  Activity 类；`getRunningTasks` 只保留 taskId 属于 Guest（或 baseIntent 带当前 Guest id）
+  的任务，并把 `baseActivity/topActivity`、`baseIntent.component` 改写为 Guest 组件，
+  清除 baseIntent 里的容器 extras（`vt.guest.id/class`）。
+- `getAppTasks` 改为用宿主身份查询（`Hooker.beginBypass` 避免递归），按 Guest taskId
+  过滤并改写后再返回；`AppTask.getTaskInfo()` 也做同样改写，避免后续读取再次泄漏。
+- `getRunningServices` 之前为空（容器 Service 是本地实例，不产生 AMS service 记录）；现在
+  过滤宿主 stub 服务并按 Guest 本地实例补 `RunningServiceInfo`（service/pid/uid/process/
+  foreground），实测返回 `io.vt.sampleapp/.SampleService`。
+
+验证（sample MainActivity 探针）：
+
+- 修复前 `tasks=[StubStandard0, DebugControlActivity]`、`appTasks` 抛 SecurityException；
+- 修复后 `tasks=[base=io.vt.sampleapp/.MainActivity|top=io.vt.sampleapp/.MainActivity]`、
+  `appTasks=[io.vt.sampleapp/.MainActivity]`、`services=[io.vt.sampleapp/.SampleService]`，
+  宿主任务/stub 服务不可见；
+- 宿主侧 `GuestLauncher` 的任务恢复路径不受影响（无 Guest 会话时钩子直接放行），
+  实测 `恢复 Guest 任务: task=…` 正常；
+- PMS 三场景 PASS=7/0；红果双模块启动 0 FATAL。
+
+### 3.6.41 四个进程槽与跨进程槽位注册表（2026-10-30 真机实测）
+
+- 槽位从 2 个扩到 4 个（`:g0–:g3`），新增对应 stub Activity/Service/Receiver/JobService 类和清单项。
+- 旧槽位分配依赖 `vt_slots` SharedPreferences；不同 Guest 进程各自缓存，导致并发分配看不到对方的槽，
+  实测会把同一 Guest 主进程再次启动到新槽。新增 `SlotRegistry`：每槽一个文件登记 Guest/进程/pid，
+  `/proc/<pid>/status` 校验存活，`createNewFile()` 原子预留；先复用“同 Guest + 同进程”，再分配空闲槽。
+- 子进程 Service/Activity 按声明进程分配槽位；静态广播 Relay 也使用同一注册表，槽被其他 Guest 占用时改选空闲槽。
+- 真机验证：sample 连续启动两次都复用 slot0（只有一个主进程）；`:remote` 的 Relay 选 slot1 并直接分发；
+  同时运行 sample 与红果时，红果主进程、`:push`、`:downloader` 分到其余槽；停止 sample 只回收自己的槽，
+  红果继续运行；停止红果后全部槽清空。PMS 三场景 PASS=7/0。
+- 限制：槽号不保证连续；槽文件预留 60s 超时，异常退出后最多占用一分钟；JobScheduler 任务按服务声明进程选槽，
+  4 槽全忙时仍退回当前进程本地执行。
+
 ## 4. 目标应用阻塞项
 
 ### 抖音（`com.ss.android.ugc.aweme`）
 
 - **已验证基本流程**：Android 16 arm64 真机可导入、经真实 Splash alias 进入推荐流、播放视频，
   Push/WsChannel Service 可启动，模块 Hook 可显示浮层；
-- **仍阻塞**：短信登录滑块后的验证码页（容器侧 ActivityResult 已修复，待真实手机号复测）、
-  登录发码被服务端拒（`/passport/mobile/send_code/` 返回 `error_code=3053` 或"系统繁忙"，
-  拿不到滑块挑战；见 3.6.28 —— 请求本身未被容器改写，失败点在 bdturing 风控采集/票据
-  守卫环节，同机官方抖音也因 bdturing 插件缺失过不了同一关）、
-  反调试/完整性校验、长时间稳定性；
-- **多进程**：Activity 与部分 Service 已支持；跨进程 Provider/Receiver、>2 进程槽仍未完成。
+- **仍阻塞**：短信登录验证码提交后服务端返回 `error_code=1049`（ticket-guard/bdms 的 TEE
+  attestation 包名为宿主 `io.vt.framework`，见 3.6.33，无 root 不可解）；发码阶段还可能被
+  验证中心返回 3053/"系统繁忙"（见 3.6.27/3.6.28）；反调试/完整性校验、长时间稳定性未处理；
+- **验证码 WebView**：沙箱子进程绑定归属已修复，滑块可正常渲染（3.6.33）。
+- **多进程**：Activity 与部分 Service 已支持，进程槽扩到 4 个（`:g0–:g3`，见 3.6.41）；
+  跨进程 Provider/Receiver 的 Binder 桥接仍未完成。
 - **跨应用广播**：Guest 内部动态/静态 Receiver 已支持；已注册 action 的广播定向宿主包，外部隐式广播语义受限。
-- **静态 Receiver 进程**：只注册主进程 Receiver，声明在 `:push` 等子进程的 Receiver 被跳过。
+- **静态 Receiver 进程**：按清单声明进程安装（主进程仅主进程，`:remote/:push` 等在对应子进程）；
+  未运行子进程的静态广播由 RelayService 拉起并直接分发；仅覆盖静态 Receiver（3.6.37）。
 - **签名/完整性/反容器**：字节系风控、Native 反调试、包完整性校验未处理。
-- **前台服务/通知、JobScheduler**：通知已可真实展示与取消；JobScheduler 仍是成功空实现，
-  AMS 前台服务语义（oom 提升、5 秒规则）未实现。
+- **前台服务/通知、JobScheduler**：通知已可真实展示与取消；JobScheduler 已镜像真实调度（见 3.6.39），
+  但 AMS 前台服务语义（oom 提升、5 秒规则）未实现；MIUI 自启动策略会拦截 Guest 进程死亡后的任务冷启动。
 - **Native/ABI**：抖音几乎全 arm64；MuMu（Android 15）上用 houdini 转译可运行官方版。
   2026-10-29 清理残留全局代理并重启后，容器版 36.4.0 可进入推荐流、播放并上滑切换，
   主进程无 SIGSEGV；`:push` 子进程仍因 `TokenObjectProvider.query` 与 `ContentResolver.query`
-  经 VT hook 递归而栈溢出（系统记录 Application Error）。此前“Splash 后原生 SIGSEGV”
+  经 VT hook 递归而栈溢出（系统记录 Application Error）。2026-10-30 真机 40.9.0 双模块
+  复测约 110s 未拉起 `:push`、无栈溢出/崩溃，暂列为未复现；此前“Splash 后原生 SIGSEGV”
   的结论受代理污染影响，需在干净代理环境复测；真实设备 40.7.0 仍需在目标版本复测，
   x86_64 模拟器不能作为最终结论。
 
@@ -1531,9 +1957,13 @@ POST https://aweme.snssdk.com/passport/mobile/send_code/
 | 静态方法 Hook | ✅机制可用；被内联的调用方需 deopt |
 | 构造方法 Hook | ✅ NewPipe `MainActivity.<init>` 实测命中（模块在 Activity 实例化前加载） |
 | `IXposedHookInitPackageResources` / `XResources` 替换 | ⚠️ 仅字符串级有限实现 |
-| `XSharedPreferences` | ✅ 只读；容器内模块界面自动镜像到 `files/module_prefs`（3.6.19） |
+| `XSharedPreferences` | ✅ 只读；容器模块设置自动镜像 prefs+files；真实模块路径回落到镜像，宿主路径拒绝（3.6.29） |
+| libxposed remote prefs / files | ✅ `getRemotePreferences` / `listRemoteFiles` / `openRemoteFile` 读容器镜像（3.6.29） |
+| 模块设置外部存储 | ⚠️ `/sdcard` 映射到容器沙箱并虚拟授予 legacy 存储权限；HookVip/Dyyds 配置页未触发，待更多模块实测（3.6.29） |
 | 新版 libxposed API（`io.github.libxposed`） | ✅ API 101/102（QAuxiliary、hongguo、Dyyds、HookVip；见 3.6.18） |
-| 模块自身设置 Activity | ✅ 容器内独立 Guest / 真机 App 双入口，设置互不影响（3.6.19） |
+| 登录 / 账号 SDK | ✅ 通用 env shim、设备身份、AppLog ID、Wi‑Fi/AppOps/电话归属、验证码 WebView；抖音短信登录 1049 属 TEE attestation 包名限制，无法无 root 绕过（3.6.32/3.6.33） |
+| 模块导入 | ✅ 已安装模块/模块 APK 显式导入；未导入不加载；模块组件只读（3.6.30） |
+| 模块自身设置 Activity | ✅ 仅容器内独立 Guest（真机界面入口已移除），设置互不影响（3.6.19/3.6.30） |
 | Native Hook / JNI 模块 | ❌ 未提供 API |
 
 ## 6. Android / ABI

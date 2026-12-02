@@ -25,3 +25,5 @@ abstract class BaseControlReceiver : BroadcastReceiver() {
 
 class ControlReceiver0 : BaseControlReceiver()
 class ControlReceiver1 : BaseControlReceiver()
+class ControlReceiver2 : BaseControlReceiver()
+class ControlReceiver3 : BaseControlReceiver()

@@ -5,17 +5,22 @@ import android.app.ActivityManager
 import android.app.Application
 import android.app.Instrumentation
 import android.content.ComponentName
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Process
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
+import io.vt.container.SlotConfig
+import io.vt.container.SlotRegistry
 import io.vt.container.data.GuestStore
 import io.vt.container.data.ModuleStore
 import io.vt.container.data.syntheticInstalledSourceDir
+import io.vt.container.job.JobMirror
 import io.vt.xposed.Hooker
 import java.io.File
 import io.vt.xposed.XposedLog
@@ -65,6 +70,7 @@ object GuestRuntime {
         hookRuntimePermissions()
         hookActivityManagerExtras()
         hookActivityManagerIdentity()
+        hookGuestTopActivity()
         hookContextIdentity()
         hookExternalStorage()
         hookStorageManager()
@@ -78,6 +84,7 @@ object GuestRuntime {
         hookMediaSession()
         hookMediaKeyAttribution()
         hookProviderIdentity()
+        hookGuestProviderNotifications()
         hookIdentity()
         PackageManagerHooks.install()
         XposedLog.log("GuestRuntime hooks installed in ${Application.getProcessName()}")
@@ -96,30 +103,32 @@ object GuestRuntime {
             return null
         }
         val processName = Application.getProcessName().orEmpty()
-        val slot = if (processName.endsWith(":g1")) 1 else 0
+        val slot = SlotConfig.slotFromProcessName(processName) ?: 0
         val guestProcess = stubIntent.getStringExtra(GuestSession.EXTRA_GUEST_PROCESS)
             ?: record.sourcePackage
+        // 进程已经起来，用当前 pid 更新跨进程槽位登记（同时清掉未完成预留）。
+        SlotRegistry.register(host, slot, record.id, guestProcess, Process.myPid())
         // Install the native path shim before Guest classes/native libraries load, so
         // early SecSDK environment scans see real app paths instead of the container.
+        // This is a generic container capability: login/account SDKs (Dragon, Aweme,
+        // and other apps using the same native security stack) must see consistent paths.
         var ioShimActive = false
-        if (record.sourcePackage == "com.phoenix.read") {
-            runCatching {
-                io.vt.xposed.VtNative.ensureLoaded()
-                val realApk = record.installedSourceDir?.takeIf { it.isNotBlank() }
-                    ?: record.baseApk().orEmpty()
-                ioShimActive = io.vt.xposed.VtNative.installEnvShim(
-                    host.packageName, record.sourcePackage, realApk,
-                    record.dataDir,
-                    record.deviceProtectedDataDir.takeIf { it.isNotBlank() }
-                        ?: (record.dataDir + "_de"),
-                    File(record.dataDir, "external").absolutePath
-                )
-                XposedLog.log("early env shim installed=$ioShimActive apk=$realApk")
-            }.onFailure { XposedLog.log("early env shim failed: $it") }
-        }
+        runCatching {
+            io.vt.xposed.VtNative.ensureLoaded()
+            val realApk = record.installedSourceDir?.takeIf { it.isNotBlank() }
+                ?: record.baseApk().orEmpty()
+            ioShimActive = io.vt.xposed.VtNative.installEnvShim(
+                host.packageName, record.sourcePackage, realApk,
+                record.dataDir,
+                record.deviceProtectedDataDir.takeIf { it.isNotBlank() }
+                    ?: (record.dataDir + "_de"),
+                File(record.dataDir, "external").absolutePath
+            )
+            XposedLog.log("early env shim installed=$ioShimActive apk=$realApk")
+        }.onFailure { XposedLog.log("early env shim failed: $it") }
         return try {
             val guestSession = GuestSession(host, record, slot, guestProcess)
-            if (ioShimActive && record.sourcePackage == "com.phoenix.read") {
+            if (ioShimActive) {
                 runCatching {
                     val identity = GuestIdentity.of(guestSession)
                     val applied = io.vt.xposed.VtNative.installDeviceProfile(
@@ -135,17 +144,22 @@ object GuestRuntime {
             guestSession.also {
                 it.initialize()
                 session = it
-                // 进程把 cmdline 改成 Guest 包名后，管理进程无法再按 :g0/:g1 识别它。
+                if (it.moduleInterface) installModulePermissionShims(it)
+                // 进程把 cmdline 改成 Guest 包名后，管理进程无法再按 :gN 识别它。
                 // 每个容器进程在会话建立时登记自己占用的槽位，停止时按槽位下发指令。
                 host.getSharedPreferences("vt_slots", Context.MODE_PRIVATE).edit()
                     .putString("slot_$slot", record.id)
+                    .putString("slot_${slot}_process", guestProcess)
+                    .putInt("slot_${slot}_pid", Process.myPid())
                     .apply()
                 hookGuestAntiDetection(it)
                 hookMetasecStackDetection(it)
                 hookMetasecBundleVersion(it)
                 installBytedanceDiagnostics(it)
-                hookDragonNetworkDiagnostics(it)
+                hookJobServiceBridge(it)
                 hookAwemeTelephonyRegistryAttribution(it)
+                hookAppOpsAttribution(it)
+                hookNetworkStatsAttribution(it)
                 hookDeviceIdentity(it)
                 hookAppLogIdentity(it)
                 hookRpcCommonIds(it)
@@ -154,6 +168,7 @@ object GuestRuntime {
                 hookDisableAutofill(it)
                 hookExternalPathRemap(it)
                 hookModulePrefsMirror(it)
+                ModuleStorageSandbox.install(it)
             }
         } catch (t: Throwable) {
             XposedLog.log("GuestSession 初始化失败")
@@ -200,69 +215,6 @@ object GuestRuntime {
             val n = runCatching { XposedBridge.hookAllMethods(r2, "a", hook).size }
                 .getOrDefault(0)
             XposedLog.log("metasec URL-event sampling shim installed=$n")
-
-            // 只读转储：看 SecSDK 交给签名器的 Map 里有哪些环境字段。
-            val seenMaps = java.util.Collections.synchronizedSet(HashSet<String>())
-            val dumpHook = object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam<*>) {
-                    val event = param.args.getOrNull(1) as? Int ?: return
-                    if (event == 2) return
-                    if (seenMaps.size >= 40) return
-                    val map = param.args.getOrNull(2) as? Map<*, *> ?: return
-                    val summary = StringBuilder()
-                    var count = 0
-                    for ((k, v) in map.entries) {
-                        if (count >= 80 || summary.length >= 2400) break
-                        count++
-                        val text = when (v) {
-                            is String -> if (v.length > 120) v.take(120) + "…" else v
-                            is ByteArray -> "bytes:${v.size}"
-                            is Map<*, *> -> "map:${v.size}"
-                            is Collection<*> -> "list:${v.size}"
-                            else -> v?.toString()?.take(120) ?: "null"
-                        }
-                        summary.append(k).append('=').append(text).append(' ')
-                    }
-                    val key = "$event:${summary.hashCode()}"
-                    if (seenMaps.add(key)) {
-                        XposedLog.log("VT-MSB event=$event fields=$count map=$summary")
-                    }
-                }
-            }
-            val d = runCatching { XposedBridge.hookAllMethods(r2, "a", dumpHook).size }
-                .getOrDefault(0)
-            XposedLog.log("metasec map dump installed=$d")
-        }
-        val managerUtils = runCatching {
-            Class.forName("com.bytedance.mobsec.metasec.ml.MSManagerUtils", false, current.classLoader)
-        }.getOrNull()
-        if (managerUtils != null) {
-            val initHook = object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam<*>) {
-                    XposedLog.log("metasec init result=${param.result} throwable=${param.throwable}")
-                }
-            }
-            val n = runCatching { XposedBridge.hookAllMethods(managerUtils, "init", initHook).size }
-                .getOrDefault(0)
-            XposedLog.log("metasec init observe installed=$n")
-        }
-        val f3 = runCatching { Class.forName("ms.bd.c.f3", false, current.classLoader) }.getOrNull()
-        if (f3 != null) {
-            var featureLogged = 0
-            val featureHook = object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam<*>) {
-                    if (featureLogged >= 3) return
-                    featureLogged++
-                    val map = param.result as? Map<*, *>
-                    val summary = map?.entries?.joinToString(",") { entry ->
-                        "${entry.key}=${(entry.value as? String)?.length ?: entry.value}"
-                    }
-                    XposedLog.log("metasec featureHash ${param.args.getOrNull(0)} -> $summary")
-                }
-            }
-            val n = runCatching { XposedBridge.hookAllMethods(f3, "getFeatureHash", featureHook).size }
-                .getOrDefault(0)
-            XposedLog.log("metasec featureHash observe installed=$n")
         }
         val switchManager = runCatching {
             Class.forName("com.bytedance.mobsec.metasec.core.SwitchManager", false, current.classLoader)
@@ -288,7 +240,6 @@ object GuestRuntime {
      * 且不产生任何网络请求。和其它系统服务一样，在 proxy 层把包名换回宿主。
      */
     private fun hookAwemeTelephonyRegistryAttribution(current: GuestSession) {
-        if (current.record.sourcePackage != "com.ss.android.ugc.aweme") return
         val proxyClass = runCatching {
             Class.forName("com.android.internal.telephony.ITelephonyRegistry\$Stub\$Proxy")
         }.getOrNull() ?: run {
@@ -299,10 +250,9 @@ object GuestRuntime {
             override fun beforeHookedMethod(param: MethodHookParam<*>) {
                 val cur = session ?: return
                 for (i in param.args.indices) {
-                    val value = param.args[i] as? String ?: continue
-                    if (value == cur.record.sourcePackage) {
-                        param.args[i] = cur.host.packageName
-                    }
+                    val value = param.args[i] ?: continue
+                    val rewritten = rewriteGuestArgument(value, cur)
+                    if (rewritten !== value) param.args[i] = rewritten
                 }
             }
         }
@@ -313,34 +263,104 @@ object GuestRuntime {
         XposedLog.log("telephony registry attribution hooks=$hooks")
     }
 
-    private fun hookDragonNetworkDiagnostics(current: GuestSession) {
-        val netReq = runCatching {
-            Class.forName("com.dragon.read.util.NetReqUtil", false, current.classLoader)
+    /**
+     * AppOpsManager 的 noteOp/startOp 会把 Guest 包名作为 callingPackage 传给
+     * IAppOpsService；服务端按 PMS 校验包归属，容器里必然抛
+     *   SecurityException: Specified package "<guest>" under uid <hostUid> but it is not
+     * 统一在 proxy 层改成宿主包名，覆盖所有 Guest（登录/账号/网络初始化常用）。
+     */
+    /**
+     * 统一改写 binder 参数中的 Guest 身份：旧接口用 String 包名，
+     * Android 12+ 部分系统服务改用 AttributionSource。只替换 Guest 包名，
+     * 其它参数/来源保持不变。
+     */
+    private fun rewriteGuestArgument(value: Any?, current: GuestSession): Any? {
+        if (value is String) {
+            return if (value == current.record.sourcePackage) current.host.packageName else value
+        }
+        if (value != null && value.javaClass.name == "android.content.AttributionSource") {
+            val pkg = runCatching {
+                value.javaClass.getMethod("getPackageName").invoke(value) as? String
+            }.getOrNull()
+            if (pkg == current.record.sourcePackage && android.os.Build.VERSION.SDK_INT >= 31) {
+                return current.host.attributionSource
+            }
+        }
+        return value
+    }
+
+    private fun hookAppOpsAttribution(current: GuestSession) {
+        val proxyClass = runCatching {
+            Class.forName("com.android.internal.app.IAppOpsService\$Stub\$Proxy")
         }.getOrNull() ?: return
+        val logged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         val hook = object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam<*>) {
-                val url = param.args.getOrNull(0) as? String ?: return
-                val raw = param.args.getOrNull(2) as? Int ?: -1
-                val data = param.args.getOrNull(3)
-                val code = runCatching {
-                    XposedHelpers.callStaticMethod(
-                        netReq, "analyseCode", param.args.getOrNull(1), raw, data
-                    ) as Int
-                }.getOrDefault(-9999)
-                if (code == 110) {
-                    XposedLog.log("VT-DIAG code=110 raw=$raw url=$url")
-                    android.util.Log.e("VT-DIAG", "code=110 raw=$raw url=${url.take(200)}")
+                val cur = session ?: return
+                var changed = false
+                for (i in param.args.indices) {
+                    val value = param.args[i] ?: continue
+                    val rewritten = rewriteGuestArgument(value, cur)
+                    if (rewritten !== value) {
+                        param.args[i] = rewritten
+                        changed = true
+                    }
+                }
+                val name = param.method?.name.orEmpty()
+                if (changed && logged.size < 20 && logged.add(name)) {
+                    XposedLog.log("AppOps attribution rewritten: $name -> ${cur.host.packageName}")
                 }
             }
         }
-        val n = runCatching {
-            XposedBridge.hookAllMethods(netReq, "doAfterDeserialization", hook).size
-        }.getOrDefault(0)
-        XposedLog.log("VT-DIAG 110 observer installed=$n")
+        var hooks = 0
+        for (method in proxyClass.declaredMethods) {
+            if (method.parameterTypes.none { it == String::class.java } &&
+                method.parameterTypes.none { it.name == "android.content.AttributionSource" }
+            ) continue
+            hooks += runCatching { XposedBridge.hookMethod(method, hook); 1 }.getOrDefault(0)
+        }
+        XposedLog.log("AppOps attribution hooks=$hooks")
+    }
+
+    /**
+     * NetworkStatsManager 的 openSessionForUsageStats 会把调用包名传给
+     * INetworkStatsService，服务端按 PMS 校验归属；容器里 SDK 用它统计流量，
+     * 被拒会产生 SecurityException。统一改写为宿主包名。
+     */
+    private fun hookNetworkStatsAttribution(current: GuestSession) {
+        val proxyClass = runCatching {
+            Class.forName("android.net.INetworkStatsService\$Stub\$Proxy")
+        }.getOrNull() ?: return
+        val logged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val hook = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                val cur = session ?: return
+                var changed = false
+                for (i in param.args.indices) {
+                    val value = param.args[i] ?: continue
+                    val rewritten = rewriteGuestArgument(value, cur)
+                    if (rewritten !== value) {
+                        param.args[i] = rewritten
+                        changed = true
+                    }
+                }
+                val name = param.method?.name.orEmpty()
+                if (changed && logged.size < 10 && logged.add(name)) {
+                    XposedLog.log("NetworkStats attribution rewritten: $name")
+                }
+            }
+        }
+        var hooks = 0
+        for (method in proxyClass.declaredMethods) {
+            if (method.parameterTypes.none { it == String::class.java } &&
+                method.parameterTypes.none { it.name == "android.content.AttributionSource" }
+            ) continue
+            hooks += runCatching { XposedBridge.hookMethod(method, hook); 1 }.getOrDefault(0)
+        }
+        XposedLog.log("NetworkStats attribution hooks=$hooks")
     }
 
     private fun hookDeviceIdentity(current: GuestSession) {
-        if (current.record.sourcePackage != "com.phoenix.read") return
         val identity = GuestIdentity.of(current)
         val secure = runCatching { Class.forName("android.provider.Settings\$Secure") }.getOrNull()
         if (secure != null) {
@@ -368,7 +388,7 @@ object GuestRuntime {
         if (telephony != null) {
             val imeiHook = object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam<*>) {
-                    param.result = identity.imei
+                    param.result = identity.imei.takeIf { it.isNotBlank() }
                 }
             }
             for (name in listOf("getImei", "getDeviceId", "getMeid")) {
@@ -401,8 +421,12 @@ object GuestRuntime {
                         val networkInterface =
                             param.thisObject as? java.net.NetworkInterface ?: return
                         if (!networkInterface.name.startsWith("wlan")) return
-                        param.result = identity.mac.split(":")
-                            .map { it.toInt(16).toByte() }.toByteArray()
+                        val parts = identity.mac.split(":")
+                        if (parts.size != 6) {
+                            param.result = null
+                            return
+                        }
+                        param.result = parts.map { it.toInt(16).toByte() }.toByteArray()
                     }
                 }
             )
@@ -424,9 +448,9 @@ object GuestRuntime {
                 override fun beforeHookedMethod(param: MethodHookParam<*>) {
                     val name = param.method.name.lowercase(java.util.Locale.US)
                     param.result = when {
-                        name.contains("vaid") -> identity.vaid
-                        name.contains("aaid") -> identity.aaid
-                        else -> identity.oaid
+                        name.contains("vaid") -> identity.vaid.takeIf { it.isNotBlank() }
+                        name.contains("aaid") -> identity.aaid.takeIf { it.isNotBlank() }
+                        else -> identity.oaid.takeIf { it.isNotBlank() }
                     }
                 }
             }
@@ -456,7 +480,6 @@ object GuestRuntime {
      * 否则换 SSAID/serial 后旧安装标识仍会把新身份关联到已标记的旧会话。
      */
     private fun hookAppLogIdentity(current: GuestSession) {
-        if (current.record.sourcePackage != "com.phoenix.read") return
         if (!GuestIdentity.hasAppInstallIdentity(current.record.dataDir)) {
             XposedLog.log("VT-APPID skipped: app install ids missing")
             return
@@ -505,7 +528,6 @@ object GuestRuntime {
      * 新设备身份仍会被旧风险会话关联。仅在 URL 返回后、签名前替换这两个参数。
      */
     private fun hookRpcCommonIds(current: GuestSession) {
-        if (current.record.sourcePackage != "com.phoenix.read") return
         if (!GuestIdentity.hasAppInstallIdentity(current.record.dataDir)) {
             XposedLog.log("VT-RPCID skipped: app install ids missing")
             return
@@ -702,66 +724,133 @@ object GuestRuntime {
 
     /**
      * 模块 App 单独作为容器 Guest 运行时，它把自己的设置写进该 Guest 的数据目录；
-     * 而容器内目标应用里的模块代码通过 XSharedPreferences 读宿主
-     * files/module_prefs/<module>/<pref>.xml。这里做单向镜像，让“容器内模块界面”
-     * 的配置只作用于容器，不读写真机模块 App 的数据。
+     * 而容器内目标应用里的模块代码通过 XSharedPreferences / libxposed remote file
+     * 读宿主 files/module_prefs/<module>/。这里做单向镜像，让“容器内模块界面”的
+     * 配置只作用于容器，不读写真机模块 App 的数据。
      */
     private fun hookModulePrefsMirror(current: GuestSession) {
         val host = hostApplication ?: return
         val packageName = current.record.sourcePackage
         val module = runCatching { ModuleStore.get(host).find(packageName) }.getOrNull() ?: return
         val mirrorDir = File(host.filesDir, "module_prefs/$packageName").apply { mkdirs() }
-        val sourceDirs = listOfNotNull(
+        val remoteMirrorDir = File(host.filesDir, "module_prefs/files/$packageName").apply { mkdirs() }
+        val prefSources = listOfNotNull(
             File(current.record.dataDir, "shared_prefs").takeIf { it.isDirectory },
             current.record.deviceProtectedDataDir.takeIf { it.isNotBlank() }
                 ?.let { File(it, "shared_prefs") }?.takeIf { it.isDirectory }
         )
-        XposedLog.log(
-            "VT-MODPREFS mirror=${mirrorDir.absolutePath} " +
-                "sources=${sourceDirs.joinToString(";") { it.absolutePath }} module=${module.label}"
+        val fileSources = listOfNotNull(
+            File(current.record.dataDir, "files").takeIf { it.isDirectory },
+            current.record.deviceProtectedDataDir.takeIf { it.isNotBlank() }
+                ?.let { File(it, "files") }?.takeIf { it.isDirectory }
         )
-        fun sync() {
+        XposedLog.log(
+            "VT-MODPREFS mirror=${mirrorDir.absolutePath} remote=${remoteMirrorDir.absolutePath} " +
+                "sources=${prefSources.joinToString(";") { it.absolutePath }} module=${module.label}"
+        )
+        val maxRemoteFileBytes = 4L * 1024 * 1024
+        val maxRemoteTotalBytes = 16L * 1024 * 1024
+
+        fun copyIfChanged(source: File, target: File): Boolean {
+            // 模块也可能通过 libxposed service 直接写镜像（HookVip 的 put/delete）。
+            // 较新的镜像视为权威，避免下一次生命周期同步用旧 prefs 覆盖新配置。
+            if (target.isFile && target.lastModified() >= source.lastModified()) {
+                return false
+            }
+            return runCatching {
+                val temp = File(target.parentFile, target.name + ".tmp")
+                source.copyTo(temp, overwrite = true)
+                if (!temp.renameTo(target)) {
+                    temp.copyTo(target, overwrite = true)
+                    temp.delete()
+                }
+                true
+            }.getOrElse {
+                XposedLog.log("VT-MODPREFS 复制 ${source.name} 失败: $it")
+                false
+            }
+        }
+
+        fun syncPrefs(): Int {
             var copied = 0
-            for (dir in sourceDirs) {
+            for (dir in prefSources) {
                 val files = dir.listFiles { file -> file.isFile && file.name.endsWith(".xml") }
                     ?: continue
                 for (file in files) {
-                    runCatching {
-                        val target = File(mirrorDir, file.name)
-                        if (target.isFile && target.lastModified() >= file.lastModified() &&
-                            target.length() == file.length()
-                        ) {
-                            return@runCatching
-                        }
-                        val temp = File(mirrorDir, file.name + ".tmp")
-                        file.copyTo(temp, overwrite = true)
-                        if (!temp.renameTo(target)) {
-                            temp.copyTo(target, overwrite = true)
-                            temp.delete()
-                        }
-                        copied += 1
-                    }.onFailure { XposedLog.log("VT-MODPREFS 复制 ${file.name} 失败: $it") }
+                    if (copyIfChanged(file, File(mirrorDir, file.name))) copied += 1
                 }
             }
-            if (copied > 0) {
-                XposedLog.log("VT-MODPREFS 已同步 $copied 个配置到 $packageName")
+            return copied
+        }
+
+        fun syncRemoteFiles(): Int {
+            var copied = 0
+            var bytes = 0L
+            for (dir in fileSources) {
+                val files = dir.listFiles { file ->
+                    file.isFile && !file.name.startsWith("classes_") &&
+                        file.length() in 1..maxRemoteFileBytes
+                } ?: continue
+                for (file in files) {
+                    if (bytes + file.length() > maxRemoteTotalBytes) break
+                    if (copyIfChanged(file, File(remoteMirrorDir, file.name))) {
+                        copied += 1
+                        bytes += file.length()
+                    }
+                }
+            }
+            return copied
+        }
+
+        val syncing = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun sync() {
+            if (!syncing.compareAndSet(false, true)) return
+            try {
+                val prefs = syncPrefs()
+                val files = syncRemoteFiles()
+                if (prefs > 0 || files > 0) {
+                    XposedLog.log(
+                        "VT-MODPREFS 已同步 prefs=$prefs files=$files 到 $packageName"
+                    )
+                }
+            } finally {
+                syncing.set(false)
             }
         }
         sync()
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        val syncTask = Runnable { sync() }
+        fun scheduleSync(delayMs: Long) {
+            handler.removeCallbacks(syncTask)
+            handler.postDelayed(syncTask, delayMs)
+        }
         val hook = object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam<*>) {
                 val target = param.thisObject ?: return
                 if (target.javaClass.classLoader !== current.classLoader) return
                 sync()
                 // apply() 的落盘是异步的，页面退出后再补一次。
-                handler.postDelayed({ sync() }, 400)
+                scheduleSync(400)
             }
         }
         for (name in listOf("onPause", "onStop", "onDestroy")) {
             runCatching { XposedBridge.hookAllMethods(Activity::class.java, name, hook) }
         }
-        XposedLog.log("VT-MODPREFS 生命周期同步已安装: $packageName")
+        // 设置页常驻前台时可能不触发 onPause；SharedPreferences 落盘后立即补一次镜像。
+        val editorClass = runCatching {
+            Class.forName("android.app.SharedPreferencesImpl\$EditorImpl")
+        }.getOrNull()
+        if (editorClass != null) {
+            val editorHook = object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam<*>) {
+                    scheduleSync(250)
+                }
+            }
+            for (name in listOf("apply", "commit")) {
+                runCatching { XposedBridge.hookAllMethods(editorClass, name, editorHook) }
+            }
+        }
+        XposedLog.log("VT-MODPREFS 同步已安装: $packageName (prefs+files)")
     }
 
     private fun hookDisableAutofill(current: GuestSession) {
@@ -904,11 +993,6 @@ object GuestRuntime {
     }
 
     fun installBytedanceDiagnostics(current: GuestSession) {
-        if (current.record.sourcePackage != "com.dragon.read" &&
-            current.record.sourcePackage != "com.phoenix.read"
-        ) {
-            return
-        }
         if (!File(current.host.filesDir, "vt_net_trace").isFile) return
         if (diagnosticsInstalled) return
         diagnosticsInstalled = true
@@ -1315,7 +1399,49 @@ object GuestRuntime {
         }.onFailure { XposedLog.log("hook callApplicationOnCreate failed: $it") }
     }
 
+    /**
+     * WebView 沙箱子进程用 BIND_EXTERNAL_SERVICE 绑定 com.google.android.webview 的
+     * SandboxedProcessService；AMS 要求 callingPackage 属于调用 UID。Guest 的 Context
+     * 传给 AMS 的包名可能是 null 或 Guest 包名，都会抛
+     * `SecurityException: BIND_EXTERNAL_SERVICE failed, calling package not owned by
+     * calling UID`，表现为验证码 WebView 一直黑屏转圈。这里只改 binder 参数。
+     */
+    private fun hookActivityManagerBindAttribution() {
+        val proxy = runCatching {
+            Class.forName("android.app.IActivityManager\$Stub\$Proxy")
+        }.getOrNull() ?: return
+        val logged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val hook = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                val current = session ?: return
+                val name = param.method.name
+                if (!name.startsWith("bind")) return
+                val args = param.args
+                // 所有重载的末尾形状都是 (…, instanceName?, callingPackage, attributionTag?,
+                // userId)，callingPackage 固定位于倒数第二个参数。
+                val index = args.size - 2
+                if (index !in args.indices) return
+                val value = args[index] as? String
+                if (value != null && value != current.record.sourcePackage) return
+                args[index] = current.host.packageName
+                if (logged.size < 10 && logged.add("$name:$value")) {
+                    XposedLog.log("VT-AMBIND $name callingPackage=$value -> ${current.host.packageName}")
+                }
+            }
+        }
+        var hooks = 0
+        for (method in proxy.declaredMethods) {
+            if (!method.name.startsWith("bind")) continue
+            hooks += runCatching {
+                XposedBridge.hookMethod(method, hook)
+                1
+            }.getOrDefault(0)
+        }
+        XposedLog.log("VT-AMBIND hooks=$hooks")
+    }
+
     private fun hookServices() {
+        hookActivityManagerBindAttribution()
         val contextImpl = runCatching { hostApplication?.baseContext?.javaClass }.getOrNull()
             ?: run {
                 XposedLog.log("hookServices: ContextImpl not found")
@@ -1557,6 +1683,7 @@ object GuestRuntime {
                 val current = session ?: return
                 val context = param.thisObject as? Context ?: return
                 if (context.packageName != current.record.sourcePackage) return
+                param.args.filterIsInstance<Intent>().firstOrNull()?.let { maybeRelayBroadcast(current, it) }
                 try {
                     val target = current.host.baseContext ?: current.host
                     val method = param.method as? java.lang.reflect.Method ?: return
@@ -1684,6 +1811,21 @@ object GuestRuntime {
         XposedLog.log("ActivityManager extras shims installed=$installed")
     }
 
+    private fun hookGuestTopActivity() {
+        val hook = object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam<*>) {
+                val current = session ?: return
+                val activity = param.thisObject as? Activity ?: return
+                if (activity.javaClass.classLoader !== current.classLoader) return
+                current.currentActivityClass = activity.javaClass.name
+                val taskId = runCatching { activity.taskId }.getOrDefault(0)
+                if (taskId > 0) current.guestTaskIds.add(taskId)
+            }
+        }
+        runCatching { XposedBridge.hookAllMethods(Activity::class.java, "onCreate", hook) }
+        runCatching { XposedBridge.hookAllMethods(Activity::class.java, "onResume", hook) }
+    }
+
     private fun hookActivityManagerIdentity() {
         val amClass = runCatching { Class.forName("android.app.ActivityManager") }
             .getOrNull() ?: return
@@ -1708,7 +1850,111 @@ object GuestRuntime {
         runCatching {
             XposedBridge.hookAllMethods(amClass, "getRunningAppProcesses", runningHook)
         }
-        XposedLog.log("ActivityManager running-process identity installed")
+        val taskHook = object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam<*>) {
+                val current = session ?: return
+                @Suppress("UNCHECKED_CAST")
+                val tasks = param.result as? List<ActivityManager.RunningTaskInfo> ?: return
+                param.result = tasks.mapNotNull { task ->
+                    if (!isGuestTask(current, task.taskId, task.baseIntent)) return@mapNotNull null
+                    rewriteGuestTask(current, task)
+                    task
+                }
+            }
+        }
+        runCatching {
+            XposedBridge.hookAllMethods(amClass, "getRunningTasks", taskHook)
+        }
+        val appTasksHook = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                val current = session ?: return
+                // Guest 包名不属于宿主 UID，直接调用会让 AMS 抛 SecurityException；
+                // 用宿主身份取任务，再过滤成 Guest 自己的任务。
+                val hostManager = current.host.getSystemService(Context.ACTIVITY_SERVICE)
+                    as? ActivityManager ?: return
+                val tasks = try {
+                    Hooker.beginBypass()
+                    hostManager.appTasks
+                } catch (t: Throwable) {
+                    XposedLog.log("getAppTasks host query failed: $t")
+                    emptyList()
+                } finally {
+                    Hooker.endBypass()
+                }
+                param.setResult(
+                    tasks.filter { task ->
+                        val info = runCatching { task.taskInfo }.getOrNull() ?: return@filter false
+                        if (!isGuestTask(current, info.taskId, info.baseIntent)) return@filter false
+                        rewriteGuestTask(current, info)
+                        true
+                    }
+                )
+            }
+        }
+        runCatching {
+            XposedBridge.hookAllMethods(amClass, "getAppTasks", appTasksHook)
+        }
+        val servicesHook = object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam<*>) {
+                val current = session ?: return
+                @Suppress("UNCHECKED_CAST")
+                val reported = param.result as? List<ActivityManager.RunningServiceInfo>
+                    ?: return
+                val guestEntries = current.runningServiceNames().map { className ->
+                    ActivityManager.RunningServiceInfo().apply {
+                        service = ComponentName(current.record.sourcePackage, className)
+                        pid = Process.myPid()
+                        uid = Process.myUid()
+                        process = current.jobServiceProcessName(className)
+                        foreground = current.isServiceForeground(className)
+                    }
+                }
+                param.result = reported.filter {
+                    it.service?.packageName != current.host.packageName
+                } + guestEntries
+            }
+        }
+        runCatching {
+            XposedBridge.hookAllMethods(amClass, "getRunningServices", servicesHook)
+        }
+        val appTaskInfoHook = object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam<*>) {
+                val current = session ?: return
+                val info = param.result as? android.app.ActivityManager.RecentTaskInfo ?: return
+                if (!isGuestTask(current, info.taskId, info.baseIntent)) return
+                rewriteGuestTask(current, info)
+            }
+        }
+        runCatching {
+            XposedBridge.hookAllMethods(
+                ActivityManager.AppTask::class.java, "getTaskInfo", appTaskInfoHook
+            )
+        }
+        XposedLog.log("ActivityManager running-process/task identity installed")
+    }
+
+    private fun isGuestTask(current: GuestSession, taskId: Int, baseIntent: Intent?): Boolean =
+        taskId in current.guestTaskIds ||
+            baseIntent?.getStringExtra(GuestSession.EXTRA_GUEST_ID) == current.record.id
+
+    private fun rewriteGuestTask(current: GuestSession, task: android.app.TaskInfo) {
+        val baseClass = task.baseIntent?.getStringExtra(GuestSession.EXTRA_GUEST_CLASS)
+        val base = baseClass
+            ?: current.record.launcherActivity
+            ?: current.record.activities.keys.firstOrNull()
+            ?: return
+        val guestPackage = current.record.sourcePackage
+        task.baseActivity = ComponentName(guestPackage, base)
+        task.topActivity = ComponentName(
+            guestPackage,
+            current.currentActivityClass ?: base
+        )
+        task.origActivity = null
+        task.baseIntent?.apply {
+            component = ComponentName(guestPackage, base)
+            removeExtra(GuestSession.EXTRA_GUEST_ID)
+            removeExtra(GuestSession.EXTRA_GUEST_CLASS)
+        }
     }
 
     private fun hookRuntimePermissions() {
@@ -1722,14 +1968,9 @@ object GuestRuntime {
                 val permissions = raw.mapNotNull { it as? String }.toTypedArray()
                 if (permissions.isEmpty()) return
                 // The process runs as the host UID, so host grants are the real capability set.
+                // Module settings Guests additionally get the container storage grant.
                 val results = IntArray(permissions.size) { index ->
-                    if (current.host.checkSelfPermission(permissions[index]) ==
-                        PackageManager.PERMISSION_GRANTED
-                    ) {
-                        PackageManager.PERMISSION_GRANTED
-                    } else {
-                        PackageManager.PERMISSION_DENIED
-                    }
+                    ModuleStorageSandbox.requestResult(current, permissions[index], current.host)
                 }
                 val ref = java.lang.ref.WeakReference(activity)
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -1764,28 +2005,84 @@ object GuestRuntime {
                 XposedBridge.hookAllMethods(Activity::class.java, name, rationaleHook).size
             }.getOrDefault(0)
         }
-        // Android 16 起“读取已安装应用”是独立权限。模块配置页用它判断能否列举应用；
-        // 容器本来就能提供 Guest 列表，对模块界面按已授予处理，避免卡在授权引导页。
-        val checkInstalledAppsHook = object : XC_MethodHook() {
+        XposedLog.log("Runtime permission shims installed=$installed")
+    }
+
+    /**
+     * 模块配置页专用：虚拟授予容器 Guest 列表/外部存储权限。仅 moduleInterface
+     * Guest 安装，避免普通 Guest 在 checkPermission 热路径上承担无效钩子。
+     */
+    private fun installModulePermissionShims(current: GuestSession) {
+        val contextPermissionHook = object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam<*>) {
-                val current = session ?: return
-                if (!current.moduleInterface) return
                 val permission = param.args.getOrNull(0) as? String ?: return
-                if (permission != "com.android.permission.GET_INSTALLED_APPS") return
-                param.setResult(PackageManager.PERMISSION_GRANTED)
+                if (permission == "com.android.permission.GET_INSTALLED_APPS") {
+                    param.setResult(PackageManager.PERMISSION_GRANTED)
+                    return
+                }
+                if (ModuleStorageSandbox.grantIfVirtual(current, permission)) {
+                    param.setResult(PackageManager.PERMISSION_GRANTED)
+                }
             }
         }
+        val pmPermissionHook = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                val permission = param.args.getOrNull(0) as? String ?: return
+                val pkg = param.args.getOrNull(1) as? String
+                if (permission == "com.android.permission.GET_INSTALLED_APPS") {
+                    if (pkg == null || pkg == current.record.sourcePackage) {
+                        param.setResult(PackageManager.PERMISSION_GRANTED)
+                    }
+                    return
+                }
+                if (pkg == current.record.sourcePackage &&
+                    ModuleStorageSandbox.grantIfVirtual(current, permission)
+                ) {
+                    param.setResult(PackageManager.PERMISSION_GRANTED)
+                }
+            }
+        }
+        var installed = 0
         hostApplication?.baseContext?.javaClass?.let { contextImpl ->
             installed += runCatching {
-                XposedBridge.hookAllMethods(contextImpl, "checkPermission", checkInstalledAppsHook).size
+                XposedBridge.hookAllMethods(contextImpl, "checkPermission", contextPermissionHook).size
+            }.getOrDefault(0)
+            installed += runCatching {
+                XposedBridge.hookAllMethods(
+                    contextImpl, "checkCallingOrSelfPermission", contextPermissionHook
+                ).size
             }.getOrDefault(0)
         }
         runCatching { Class.forName("android.app.ApplicationPackageManager") }.getOrNull()?.let { pmClass ->
             installed += runCatching {
-                XposedBridge.hookAllMethods(pmClass, "checkPermission", checkInstalledAppsHook).size
+                XposedBridge.hookAllMethods(pmClass, "checkPermission", pmPermissionHook).size
             }.getOrDefault(0)
         }
-        XposedLog.log("Runtime permission shims installed=$installed")
+        XposedLog.log("Module permission shims installed=$installed")
+    }
+
+    /**
+     * Guest Provider 的 insert/update 内部调用 ContentResolver.notifyChange 时，
+     * 系统会用 authority 去真机 PMS 找真实安装的同名 Provider；容器 Guest UID 与
+     * 真机包 UID 不同，会抛 Permission Denial。Guest Provider 已在本地路由，
+     * 这里吞掉对本地 authority 的跨进程通知，避免账号/推送 SDK 初始化被中断。
+     */
+    private fun hookGuestProviderNotifications() {
+        val logged = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        val hook = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                val current = session ?: return
+                val uri = param.args.getOrNull(0) as? Uri ?: return
+                val authority = uri.authority ?: return
+                if (!current.hasGuestProvider(authority)) return
+                if (logged.size < 20 && logged.add(authority)) {
+                    XposedLog.log("Guest provider notify swallowed: $authority")
+                }
+                param.result = null
+            }
+        }
+        runCatching { XposedBridge.hookAllMethods(ContentResolver::class.java, "notifyChange", hook) }
+        XposedLog.log("Guest provider notification shims installed")
     }
 
     private fun hookContextIdentity() {
@@ -2060,11 +2357,38 @@ object GuestRuntime {
         if (schedulerClasses.isNotEmpty()) {
             val jobHook = object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam<*>) {
-                    if (session == null) return
+                    val current = session ?: return
                     val method = param.method as? java.lang.reflect.Method ?: return
-                    val successInt = method.name == "schedule" || method.name == "enqueue" ||
-                        method.name == "scheduleAsPackage"
-                    param.setResult(zeroValue(method.returnType, successInt))
+                    when (method.name) {
+                        "schedule", "enqueue", "scheduleAsPackage" -> {
+                            val info = param.args.getOrNull(0) as? android.app.job.JobInfo
+                                ?: return
+                            param.setResult(scheduleGuestJob(current, info))
+                        }
+                        "cancel" -> {
+                            val id = param.args.getOrNull(0) as? Int ?: return
+                            JobMirror.cancel(current.host, current.record.id, id)
+                            param.setResult(null)
+                        }
+                        "cancelAll" -> {
+                            JobMirror.cancelAll(current.host, current.record.id)
+                            param.setResult(null)
+                        }
+                        "getAllPendingJobs" -> {
+                            param.setResult(JobMirror.pending(current.host, current.record.id))
+                        }
+                        "getPendingJob" -> {
+                            val id = param.args.getOrNull(0) as? Int ?: return
+                            param.setResult(
+                                JobMirror.pendingJob(current.host, current.record.id, id)
+                            )
+                        }
+                        "getStartedJobs" -> param.setResult(emptyArray<android.app.job.JobInfo>())
+                        "getPendingJobReasons" -> param.setResult(IntArray(0))
+                        "getPendingJobReason" -> param.setResult(0)
+                        "getAllJobSnapshots" -> param.setResult(emptyList<Any>())
+                        else -> param.setResult(zeroValue(method.returnType))
+                    }
                 }
             }
             var installedJobs = 0
@@ -2081,11 +2405,66 @@ object GuestRuntime {
                 }
             }
             XposedLog.log(
-                "JobScheduler shims installed=$installedJobs classes=" +
+                "JobScheduler mirror hooks installed=$installedJobs classes=" +
                     schedulerClasses.joinToString { it.name }
             )
         }
         XposedLog.log("system service shims installed")
+    }
+
+    private fun scheduleGuestJob(
+        current: GuestSession,
+        info: android.app.job.JobInfo
+    ): Int {
+        val serviceClass = info.service?.className ?: run {
+            XposedLog.log("VTJOB schedule without service component")
+            return android.app.job.JobScheduler.RESULT_FAILURE
+        }
+        val processName = current.jobServiceProcessName(serviceClass)
+        return JobMirror.schedule(
+            current.host,
+            current.record.id,
+            current.slotForProcess(processName),
+            serviceClass,
+            processName,
+            info
+        )
+    }
+
+    /**
+     * Guest JobService 通过宿主 StubJobService 的真实 JobParameters 运行；
+     * getJobId 需要还原成 Guest 的原始 id，jobFinished 由 StubJobService 代为回调，
+     * 避免 Guest 实例上的框架回调字段为空。
+     */
+    private fun hookJobServiceBridge(current: GuestSession) {
+        runCatching {
+            val paramsClass = Class.forName("android.app.job.JobParameters")
+            val idHook = object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                    val cur = session ?: return
+                    val id = cur.guestJobIdFor(param.thisObject) ?: return
+                    param.setResult(id)
+                }
+            }
+            XposedBridge.hookAllMethods(paramsClass, "getJobId", idHook)
+        }.onFailure { XposedLog.log("VTJOB JobParameters hook failed: $it") }
+        runCatching {
+            val serviceClass = Class.forName("android.app.job.JobService")
+            val finishHook = object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam<*>) {
+                    val cur = session ?: return
+                    val service = param.thisObject as? android.app.job.JobService ?: return
+                    val params = param.args.getOrNull(0) as? android.app.job.JobParameters
+                        ?: return
+                    val wants = param.args.getOrNull(1) as? Boolean ?: false
+                    if (cur.onGuestJobFinished(service, params, wants)) {
+                        param.setResult(null)
+                    }
+                }
+            }
+            XposedBridge.hookAllMethods(serviceClass, "jobFinished", finishHook)
+        }.onFailure { XposedLog.log("VTJOB JobService hook failed: $it") }
+        XposedLog.log("VTJOB bridge hooks installed")
     }
 
     private fun hookNotificationManager() {
@@ -2449,6 +2828,20 @@ object GuestRuntime {
                 "getActiveNetworkInfoForType",
                 "getNetworkInfoForType"
             ),
+            // Cronet/TTNet 会调用 WifiManager.getDhcpInfo() 获取网络信息；
+            // 该 binder 调用带 callingPackage，服务端按 UID 校验会抛
+            //   SecurityException: Package <guest> does not belong to <hostUid>
+            Context.WIFI_SERVICE to listOf(
+                "getDhcpInfo",
+                "getConnectionInfo",
+                "getScanResults",
+                "getConfiguredNetworks",
+                "getWifiState",
+                "isWifiEnabled",
+                "getMacAddress",
+                "getBSSID",
+                "getSSID"
+            ),
             Context.TELEPHONY_SERVICE to listOf(
                 "getDataNetworkType",
                 "getVoiceNetworkType",
@@ -2512,9 +2905,10 @@ object GuestRuntime {
                         val args = param.args ?: return
                         var changed = false
                         for (i in args.indices) {
-                            val a = args[i] as? String ?: continue
-                            if (a == cur.record.sourcePackage) {
-                                args[i] = cur.host.packageName
+                            val value = args[i] ?: continue
+                            val rewritten = rewriteGuestArgument(value, cur)
+                            if (rewritten !== value) {
+                                args[i] = rewritten
                                 changed = true
                             }
                         }
@@ -2527,8 +2921,10 @@ object GuestRuntime {
                     }
                 }
                 for (method in proxy.javaClass.methods) {
-                    // 只处理带 String 参数的接口方法（AIDL 的 callingPackage/attributionTag）
-                    if (!method.parameterTypes.any { it == String::class.java }) continue
+                    // 处理 String 或 AttributionSource 形式的 callingPackage
+                    if (method.parameterTypes.none { it == String::class.java } &&
+                        method.parameterTypes.none { it.name == "android.content.AttributionSource" }
+                    ) continue
                     if (method.name.startsWith("equals") || method.name.startsWith("hashCode")) continue
                     installed += runCatching {
                         XposedBridge.hookMethod(method, proxyHook)
@@ -2652,6 +3048,79 @@ object GuestRuntime {
         else -> null
     }
 
+    private val broadcastRelayTimes =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /**
+     * 未运行的子进程无法收到静态 Receiver 广播；主 Guest 发送广播时若命中
+     * 子进程声明的 action，就启动该槽位的 RelayService，注册 Receiver 后重发。
+     */
+    /**
+     * 未运行的子进程无法收到静态 Receiver 广播；命中子进程声明的 action 时，
+     * 启动对应槽位的 RelayService，注册 Receiver 后重发。由既有 Guest
+     * sendBroadcast 钩子调用，避免后装钩子被 before 短路。
+     */
+    private fun maybeRelayBroadcast(current: GuestSession, intent: Intent) {
+        if (intent.component != null) return
+        val action = intent.action ?: return
+        val target = receiverProcessForAction(current, action) ?: return
+        if (target == current.guestProcessName) return
+        val otherSlot = current.slotForProcess(target) ?: return
+        if (otherSlot == current.slot) return
+        if (SlotRegistry.isRunning(current.host, otherSlot, current.record.id, target)) return
+        val key = "$action@$target"
+        val now = System.currentTimeMillis()
+        val prev = broadcastRelayTimes[key]
+        if (prev != null && now - prev < 3000) return
+        broadcastRelayTimes[key] = now
+        val relay = Intent()
+            .setClassName(
+                current.host.packageName,
+                "io.vt.container.stub.BroadcastRelayService$otherSlot"
+            )
+            .putExtra(GuestSession.EXTRA_GUEST_ID, current.record.id)
+            .putExtra(GuestSession.EXTRA_GUEST_PROCESS, target)
+            .putExtra(GuestSession.EXTRA_GUEST_INTENT, intent)
+        runCatching { current.host.startService(relay) }
+            .onFailure {
+                SlotRegistry.release(current.host, otherSlot)
+                XposedLog.log("Broadcast relay start failed: $it")
+            }
+        XposedLog.log("Broadcast relay: $action -> $target slot=$otherSlot")
+    }
+
+    private fun receiverProcessForAction(current: GuestSession, action: String): String? {
+        for (receiver in current.record.receivers) {
+            if (action !in receiver.actions) continue
+            val declared = receiver.processName
+            val process = when {
+                declared.isNullOrBlank() -> current.record.sourcePackage
+                declared.startsWith(":") -> current.record.sourcePackage + declared
+                else -> declared
+            }
+            if (process == current.guestProcessName) continue
+            return process
+        }
+        return null
+    }
+
+    private fun slotRunning(slot: Int): Boolean {
+        val host = hostApplication ?: return false
+        val prefs = host.getSharedPreferences("vt_slots", Context.MODE_PRIVATE)
+        val pid = prefs.getInt("slot_${slot}_pid", 0)
+        if (pid > 0) {
+            val status = runCatching { File("/proc/$pid/status").readText() }.getOrNull()
+            val uid = status?.lineSequence()?.firstOrNull { it.startsWith("Uid:") }
+                ?.split(Regex("\\s+"))?.getOrNull(1)?.toIntOrNull()
+            if (uid == Process.myUid()) return true
+        }
+        val manager = host.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            ?: return false
+        return manager.getRunningAppProcesses()?.any {
+            it.processName == "${host.packageName}:g$slot"
+        } == true
+    }
+
     private fun hookProviderIdentity() {
         val activityThread = runCatching { Class.forName("android.app.ActivityThread") }.getOrNull()
             ?: return
@@ -2736,4 +3205,5 @@ object GuestRuntime {
         }
         XposedLog.log("Field not found: $name on ${target.javaClass.name}")
     }
+
 }

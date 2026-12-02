@@ -29,16 +29,20 @@ TaiChi 类工具通常需要 root，或者要在安装前重打包 APK。VT 采�
 
 - **应用导入**：从已安装应用复制 base + split APK，复制原生库、图标、Activity 表和原始签名；隐藏系统应用和游戏。
 - **应用更新**：按真机版本号检测更新；导入到同一数据目录，保留已启用模块；支持 `autoUpdate` 启动前更新。
-- **Xposed 模块管理**：扫描已安装模块（`xposedmodule` 元数据或 `assets/xposed_init` / `META-INF/xposed/java_init.list`），支持按应用启用/停用、模块 APK 文件导入。
-  - **模块界面双入口**：模块页可分别打开“容器内界面”和“真机界面”。容器内界面把模块 App 作为独立
-    Guest 运行，其 `shared_prefs` 自动镜像到宿主 `files/module_prefs/<module>`，目标 Guest 里的模块通过
-    `XSharedPreferences` 读取；真机模块 App 与容器内设置互不影响。详见
+- **Xposed 模块管理**：模块需像应用一样在「模块」页显式导入（已安装模块会复制 APK 进容器，或直接导入模块 APK），只有导入后的模块才能被应用启用/加载；应用与模块分列表管理。
+  - **红果精简模块**：`module-hongguo-lite/` 针对红果短剧移除底部商城/福利与红包挂件，
+    并拦截商城/福利/游戏/提现等入口路由；不改动视频与推荐流，也不遮挡 Compose 页面。
+  - **模块界面只走容器**：模块页只提供“容器内界面”，把模块 App 作为独立 Guest 运行；
+    其 `shared_prefs` 自动镜像到宿主 `files/module_prefs/<module>`，目标 Guest 里的模块通过
+    `XSharedPreferences` 读取。不再提供真机界面入口，真机模块 App 与容器内设置互不影响。详见
     [COMPATIBILITY 3.6.19](docs/COMPATIBILITY.md)。
     注意：自带激活自检的模块（如 HookVip）对容器视图逐项校验（清单值、安装路径、
     类加载器形态等），此前因 `appComponentFactory` 与清单不符、框架名不在其白名单
     而先后"自杀"与"加载不生效"；已按真机/LSPosed 协议修复并真机验证业务 Hook
     安装生效（见 3.6.21/3.6.22）。本项目不依赖 root，也不主动绕过模块的完整性保护，
     容器只保证视图与协议语义和真机一致。
+- **登录/账号兼容（2026-10-30）**：原生路径 shim、设备身份、AppLog ID 对齐、电话/Wi‑Fi/AppOps/NetworkStats
+  归属校验改为通用容器逻辑，不再按单个应用门控；抖音 3053 服务端风控与跨应用抖音授权仍受限。
 - **Guest 运行时**：
   - Guest `LoadedApk` / `Application` / `Resources` / `DexClassLoader` / `ContextImpl`；
   - `ActivityThread.performLaunchActivity` 意图、ActivityInfo、LoadedApk 替换；
@@ -64,8 +68,8 @@ TaiChi 类工具通常需要 root，或者要在安装前重打包 APK。VT 采�
   - **真机身份与权限**：`Application.getProcessName`/`Process.myProcessName` 伪装、Application 先于 Activity、
     Provider 先于 onCreate、补充宿主普通权限、StorageManager/Environment 重定向、File null 路径兜底、
     Toast 窗口包名/Context 宿主化（避免 `Package ... not in UID ...`）。
-  - **模块热更新兼容**：模块 APK 被重新安装/更新后，Guest 会通过 PackageManager 回退到当前 APK 路径，
-    不再因模块路径失效而跳过加载。
+  - **模块版本管理**：模块 APK 导入后保存为容器内只读副本；真机模块更新后需在「模块」页重新导入，
+    避免直接加载可写 dex（Android 14+ 会拒绝）。
   - **启动时序与 alias**：Guest Application 在首个 Activity 实例化之前创建（与真实进程启动一致）；
     activity-alias 保留组件语义、实例化时映射 `targetActivity`，应用仍能判断“从闪屏进入”并执行启动初始化。
   - **Activity 结果回调**：`startActivityForResult` 的 Activity 调用方不再被替换为宿主 Application，
@@ -164,15 +168,20 @@ TaiChi 类工具通常需要 root，或者要在安装前重打包 APK。VT 采�
 adb install -r app/build/outputs/apk/releaseTest/app-x86_64-releaseTest.apk  # 按 ABI 选择
 adb install -r sample-app/build/outputs/apk/debug/sample-app-debug.apk
 adb install -r sample-module/build/outputs/apk/debug/sample-module-debug.apk
+
+# 4. 可选：红果精简模块（安装后在 VT「模块」页导入并启用）
+./gradlew :module-hongguo-lite:assembleDebug
+adb install -r module-hongguo-lite/build/outputs/apk/debug/module-hongguo-lite-debug.apk
 ```
 
 ### 使用
 
-1. 打开 VT → 右下角 **导入** → 选择应用（默认隐藏系统应用与游戏）。
-2. 点击应用卡片 → 打开详情 → 勾选要生效的 Xposed 模块。
-3. 点 **启动**。应用会在 `:g0`/`:g1` 进程内打开；模块日志见 **日志** 页。
-4. 真机应用更新后，点 **检查更新** 或开启 **随真机更新**，VT 会复制新 APK 并保留容器数据与模块选择。
-5. 详情页可 **停止** 容器进程、**清除数据**、**删除导入**。
+1. 打开 VT → 右上角 **+** → 选择应用（默认隐藏系统应用、游戏和 Xposed 模块）。
+2. 打开 **模块** 页 → **导入模块** → 选择已安装模块或模块 APK；未导入的模块不会加载。
+3. 点击应用卡片 → 打开详情 → 勾选已导入的 Xposed 模块。
+4. 点 **启动**。应用会在 `:g0`/`:g1` 进程内打开；模块日志见 **日志** 页。
+5. 真机应用更新后，点 **检查更新** 或开启 **随真机更新**，VT 会复制新 APK 并保留容器数据与模块选择。
+6. 详情页可 **停止** 容器进程、**清除缓存/数据**、**删除导入**；模块配置界面从模块卡片打开。
 
 ### 自动化调试（仅 debug 构建）
 
@@ -210,6 +219,7 @@ xposed/              Xposed API 82 + LSPlant/Dobby JNI + MiniDebugInfo 符号解
 sample-app/          端到端测试 Guest（多 Activity、Application、数据计数）
 sample-module/       示例 Xposed 模块（Hook getMessage / appTag）
 sample-libxposed/    libxposed API 示例模块
+module-hongguo-lite/ 红果短剧精简模块（隐藏商城/福利与红包挂件）
 docs/                架构、兼容性、测试证据
 scripts/             adb/OCR UI 自动化与冒烟场景
 ```

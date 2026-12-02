@@ -29,6 +29,9 @@ class ModuleServiceBinder(
 
     private val logCount = java.util.concurrent.atomic.AtomicInteger()
 
+    /** libxposed remote files 与 LibxposedBridge.remoteDir() 保持同一路径。 */
+    private val remoteDir = File(prefsDir, "files")
+
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
         if (logCount.incrementAndGet() <= 40) {
             XposedLog.log("VT-XPOSE transact code=$code from=$modulePackage")
@@ -328,12 +331,15 @@ class ModuleServiceBinder(
     }
 
     private fun listRemoteFiles(): Array<String> {
-        return prefsDir.listFiles()?.map { it.name }?.toTypedArray() ?: emptyArray()
+        return remoteDir.listFiles()
+            ?.filter { it.isFile }
+            ?.map { it.name }
+            ?.toTypedArray() ?: emptyArray()
     }
 
     private fun openRemoteFile(name: String): ParcelFileDescriptor? {
         if (name.contains('/') || name.contains('\\')) return null
-        val file = File(prefsDir, name)
+        val file = File(remoteDir, name)
         if (!file.isFile) return null
         return runCatching {
             ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
@@ -342,7 +348,7 @@ class ModuleServiceBinder(
 
     private fun deleteRemoteFile(name: String?): Boolean {
         if (name == null || name.contains('/') || name.contains('\\')) return false
-        return File(prefsDir, name).delete()
+        return File(remoteDir, name).delete()
     }
 
     companion object {

@@ -52,6 +52,8 @@ public final class VtNative {
     public static native boolean installEnvShim(String hostPackage, String guestPackage,
             String realApk, String dataDir, String deviceDataDir, String externalDir);
 
+    public static native boolean setProcessName(String name);
+
     public static native boolean installDeviceProfile(String model, String brand, String device,
             String manufacturer, String fingerprint, String display, String serial);
 

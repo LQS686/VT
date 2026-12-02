@@ -158,7 +158,9 @@ internal object GuestIdentity {
     }
 
     fun of(current: GuestSession): GuestDeviceIdentity {
-        val identity = deviceIdentities.computeIfAbsent(current.record.id) {
+        val identity = applyRealDeviceFields(
+            current,
+            deviceIdentities.computeIfAbsent(current.record.id) {
             val identityFile = File(current.record.dataDir, ".vt_identity.properties")
             loadPersistedIdentity(identityFile)?.let { id ->
                 XposedLog.log("VT-ID persisted serial=${id.serial}")
@@ -226,14 +228,24 @@ internal object GuestIdentity {
                 Build.FINGERPRINT
             }
             val display = if (emulator) buildId else Build.DISPLAY
+            // 物理真机上 Guest 使用宿主真实设备值，避免 VT.../随机 IMEI 等
+            // 明显合成特征；安装级 ID（iid/did/clientUdid）仍按 Guest 隔离。
+            val host = if (emulator) null else hostDeviceValues(current)
+            XposedLog.log(
+                "VT-ID realDevice emulator=$emulator ssaid=${host?.ssaid} " +
+                    "serial=${host?.serial} imei=${host?.imei} mac=${host?.mac} " +
+                    "oaid=${host?.oaid} vaid=${host?.vaid} aaid=${host?.aaid}"
+            )
             GuestDeviceIdentity(
-                androidId = hex(0, 8),
-                oaid = uuid(8),
-                vaid = uuid(24),
-                aaid = uuid(40),
-                serial = "VT" + hex(56, 5).uppercase(Locale.US),
-                mac = "02:" + (0 until 5).joinToString(":") { hex(61 + it, 1) },
-                imei = imei,
+                androidId = host?.ssaid ?: hex(0, 8),
+                oaid = host?.oaid ?: if (emulator) uuid(8) else "",
+                vaid = host?.vaid ?: if (emulator) uuid(24) else "",
+                aaid = host?.aaid ?: if (emulator) uuid(40) else "",
+                serial = if (emulator) "VT" + hex(56, 5).uppercase(Locale.US)
+                else (host?.serial ?: "unknown"),
+                mac = if (emulator) "02:" + (0 until 5).joinToString(":") { hex(61 + it, 1) }
+                else (host?.mac ?: "02:00:00:00:00:00"),
+                imei = if (emulator) imei else (host?.imei ?: ""),
                 model = profile.model,
                 brand = profile.brand,
                 device = profile.device,
@@ -254,7 +266,7 @@ internal object GuestIdentity {
                         "salt=${salt.take(8)}"
                 )
             }
-        }
+        })
 
         val appIds = readAppInstallIdentity(current.record.dataDir) ?: return identity
         if (identity.iid == appIds.iid && identity.did == appIds.did &&
@@ -280,6 +292,116 @@ internal object GuestIdentity {
         }
         XposedLog.log("VT-ID aligned to app install iid=${aligned.iid} did=${aligned.did}")
         return aligned
+    }
+
+    private data class HostDeviceValues(
+        val ssaid: String?,
+        val serial: String?,
+        val imei: String?,
+        val mac: String?,
+        val oaid: String?,
+        val vaid: String?,
+        val aaid: String?
+    )
+
+    @Volatile
+    private var hostValues: HostDeviceValues? = null
+
+    private fun hostDeviceValues(current: GuestSession): HostDeviceValues =
+        hostValues ?: synchronized(this) {
+            hostValues ?: run {
+                val ids = readRealOaid(current)
+                HostDeviceValues(
+                    ssaid = runCatching {
+                        Settings.Secure.getString(current.host.contentResolver, "android_id")
+                    }.getOrNull()?.takeIf { it.isNotBlank() },
+                    serial = runCatching { Build.getSerial() }
+                        .getOrNull()?.takeIf { it.isNotBlank() },
+                    imei = runCatching {
+                        (current.host.getSystemService(android.content.Context.TELEPHONY_SERVICE)
+                            as? android.telephony.TelephonyManager)?.imei
+                    }.getOrNull()?.takeIf { it.isNotBlank() },
+                    mac = runCatching {
+                        (current.host.getSystemService(android.content.Context.WIFI_SERVICE)
+                            as? android.net.wifi.WifiManager)?.connectionInfo?.macAddress
+                    }.getOrNull()?.takeIf { it.isNotBlank() },
+                    oaid = ids.first,
+                    vaid = ids.second,
+                    aaid = ids.third
+                ).also { hostValues = it }
+            }
+        }
+
+    /** 旧身份文件升级：保留安装级 iid/did，设备级字段改为宿主真实值。 */
+    private fun applyRealDeviceFields(
+        current: GuestSession,
+        identity: GuestDeviceIdentity
+    ): GuestDeviceIdentity {
+        if (Build.MODEL == "SM-S9110") return identity
+        val host = hostDeviceValues(current)
+        val updated = identity.copy(
+            androidId = host.ssaid ?: identity.androidId,
+            oaid = host.oaid ?: "",
+            vaid = host.vaid ?: "",
+            aaid = host.aaid ?: "",
+            serial = host.serial ?: "unknown",
+            mac = host.mac ?: "02:00:00:00:00:00",
+            imei = host.imei ?: ""
+        )
+        if (updated == identity) return identity
+        deviceIdentities[current.record.id] = updated
+        runCatching {
+            storePersistedIdentity(
+                File(current.record.dataDir, ".vt_identity.properties"),
+                updated
+            )
+        }
+        XposedLog.log(
+            "VT-ID upgraded to host identity ssaid=${updated.androidId} " +
+                "serial=${updated.serial} mac=${updated.mac} imei=${updated.imei} " +
+                "oaid=${updated.oaid}"
+        )
+        return updated
+    }
+
+    /**
+     * 读取真机 MSA/OAID provider 的真实值；provider 可能阻塞，最多等 1s，
+     * 失败则返回空值（比随机 UUID 更接近真机无 provider 时的行为）。
+     */
+    private fun readRealOaid(current: GuestSession): Triple<String?, String?, String?> {
+        val result = java.util.concurrent.atomic.AtomicReference<
+            Triple<String?, String?, String?>?>(null)
+        val work = Thread {
+            result.set(runCatching {
+                val cls = Class.forName(
+                    "com.android.id.impl.IdProviderImpl", false, current.classLoader
+                )
+                val instance = cls.getDeclaredConstructor().newInstance()
+                var oaid: String? = null
+                var vaid: String? = null
+                var aaid: String? = null
+                for (method in cls.declaredMethods) {
+                    if (method.returnType != String::class.java) continue
+                    if (method.parameterTypes.size != 1 ||
+                        method.parameterTypes[0] != android.content.Context::class.java
+                    ) continue
+                    val value = runCatching {
+                        method.invoke(instance, current.host) as? String
+                    }.getOrNull()?.takeIf { it.isNotBlank() } ?: continue
+                    val name = method.name.lowercase(Locale.US)
+                    when {
+                        name.contains("vaid") -> if (vaid == null) vaid = value
+                        name.contains("aaid") -> if (aaid == null) aaid = value
+                        else -> if (oaid == null) oaid = value
+                    }
+                }
+                Triple(oaid, vaid, aaid)
+            }.getOrNull())
+        }
+        work.isDaemon = true
+        work.start()
+        runCatching { work.join(1000) }
+        return result.get() ?: Triple(null, null, null)
     }
 
     fun rewriteIds(url: String, identity: GuestDeviceIdentity): String {
